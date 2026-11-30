@@ -490,6 +490,7 @@ enum { TRI_FMT_R=0, TRI_FMT_I, TRI_FMT_S, TRI_FMT_B, TRI_FMT_U, TRI_FMT_J };
 #define TRI_A5 15u
 #define TRI_A6 16u
 #define TRI_A7 17u
+#define TRI_T6 31u
 
 #define TRI_IMM7_MAX 1093       /* (3^7-1)/2 */
 #define TRI_IMM13_MAX 797161    /* (3^13-1)/2 */

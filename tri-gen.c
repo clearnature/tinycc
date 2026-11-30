@@ -520,6 +520,10 @@ ST_FUNC void load(int r, SValue *sv)
         }
         return;
     }
+    if ((fr & VT_BIGLIT) && v == VT_CONST) {
+        tri_load_imm_hw(rr, tri_biglit_get((int)sv->c.i));
+        return;
+    }
     if (v == VT_CONST) {
         if (fr & VT_SYM) {
             tri_lui_load(rr, sv->sym, (int)(int64_t)sv->c.i);
@@ -635,6 +639,112 @@ ST_FUNC void store(int r, SValue *sv)
     o(TRI_ENC_S(TRI_OP_STORE, fc, rr, base, funct));
 }
 
+/* ---- 调用 ABI 辅助（2026-11-30 T1/T2，对齐 trirv_cc） ----
+ * 参数槽一律 9 tryte；显式实参按声明序进参数块（块内索引不含隐藏 sret）；
+ * t6 = 块基址；返回 struct 走隐藏 a0（sret）。 */
+static void tri_addr_s0(int off, int dst)
+{
+    if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
+        TRI_ADDI(dst, TRI_S0, off);
+    } else {
+        unsigned __int128 x = (unsigned __int128)(int64_t)off;
+        if ((int64_t)off < 0)
+            x += (__int128)3486784401LL * (__int128)3486784401LL * 243; /* 3^45 */
+        tri_load_imm_hw(TRI_T1, x);
+        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_S0,
+                    TRI_ADD_FUNCT, dst));
+    }
+}
+
+static void tri_store_s0(int off, int reg, int funct)
+{
+    if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
+        o(TRI_ENC_S(TRI_OP_STORE, off, reg, TRI_S0, funct));
+    } else {
+        tri_addr_s0(off, TRI_T2);
+        o(TRI_ENC_S(TRI_OP_STORE, 0, reg, TRI_T2, funct));
+    }
+}
+
+/* s0+dst_off 起的本地对象，从 src_reg 指向的源逐 9-tryte 字拷入。
+ * src_reg 会被推进（调用方此后不再需要该实参寄存器）。 */
+static void tri_fstore_s0(int off, int freg)
+{
+    if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
+        o(TRI_ENC_S(TRI_FSW_OP, off, freg, TRI_S0, 3));
+    } else {
+        tri_addr_s0(off, TRI_T2);
+        o(TRI_ENC_S(TRI_FSW_OP, 0, freg, TRI_T2, 3));
+    }
+}
+
+static void tri_copy_s0(int dst_off, int src_reg, int bytes)
+{
+    int words = (bytes + 8) / 9;
+    tri_addr_s0(dst_off, TRI_T2);
+    for (int i = 0; i < words; i++) {
+        o(TRI_ENC_I(TRI_OP_LOAD, 0, src_reg, 2, TRI_T1));
+        o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_T1, TRI_T2, 2));
+        TRI_ADDI(src_reg, src_reg, 9);
+        TRI_ADDI(TRI_T2, TRI_T2, 9);
+    }
+}
+
+/* 调用前后抬/落 sp（参数块在 [sp, sp+n)）。 */
+static void tri_sp_adjust(long long n)
+{
+    if (n == 0)
+        return;
+    if (n >= -TRI_IMM7_MAX && n <= TRI_IMM7_MAX) {
+        TRI_ADDI(TRI_SP, TRI_SP, (int)n);
+    } else {
+        unsigned __int128 x = (unsigned __int128)(int64_t)(n < 0 ? -n : n);
+        tri_load_imm_hw(TRI_T1, x);
+        if (n < 0)
+            o(TRI_ENC_R(TRI_SUB_OP, TRI_SUB_FUNCT2, TRI_T1, TRI_SP,
+                        TRI_SUB_FUNCT, TRI_SP));
+        else
+            o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
+                        TRI_ADD_FUNCT, TRI_SP));
+    }
+}
+
+static void tri_store_sp(int off, int reg)
+{
+    if (off >= 0 && off <= TRI_IMM7_MAX) {
+        o(TRI_ENC_S(TRI_OP_STORE, off, reg, TRI_SP, 2));
+    } else {
+        tri_load_imm_hw(TRI_T1, (unsigned __int128)off);
+        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
+                    TRI_ADD_FUNCT, TRI_T0));
+        o(TRI_ENC_S(TRI_OP_STORE, 0, reg, TRI_T0, 2));
+    }
+}
+
+static void tri_load_t6(int rd, int off)
+{
+    if (off >= 0 && off <= TRI_IMM7_MAX) {
+        o(TRI_ENC_I(TRI_OP_LOAD, off, TRI_T6, 2, rd));
+    } else {
+        tri_load_imm_hw(TRI_T1, (unsigned __int128)off);
+        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_T6,
+                    TRI_ADD_FUNCT, TRI_T0));
+        o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_T0, 2, rd));
+    }
+}
+
+static void tri_load_sp(int rd, int off)
+{
+    if (off >= 0 && off <= TRI_IMM7_MAX) {
+        o(TRI_ENC_I(TRI_OP_LOAD, off, TRI_SP, 2, rd));
+    } else {
+        tri_load_imm_hw(TRI_T1, (unsigned __int128)off);
+        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
+                    TRI_ADD_FUNCT, TRI_T0));
+        o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_T0, 2, rd));
+    }
+}
+
 /* ---- 函数序/跋（帧：9-tryte；ra@s0-9、s0@s0-18；序言 5 槽回填） ---- */
 static int func_sub_sp_offset, num_va_regs, func_va_list_ofs;
 
@@ -642,54 +752,83 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
 {
     CType *func_type = &func_sym->type;
     Sym *sym;
-    int align, areg = 0, param_addr;
+    int align, areg = 0, param_addr, pidx = 0;
 
     sym = func_type->ref;
     loc = -18;
     func_sub_sp_offset = ind;
     ind += 20 * 4;                               /* 预留 20 槽（epilog 回填；大帧物化需要） */
 
-    if (type_size(&func_vt, &align) > XLEN) {
+    /* sret：返回 struct（任意大小，对齐 trirv_cc）或 >45-trit 返回对象
+       走隐藏 a0；显式参数寄存器窗口整体后移一位（a1..a7）。 */
+    if ((func_vt.t & VT_BTYPE) == VT_STRUCT ||
+        type_size(&func_vt, &align) > XLEN) {
         loc -= 9;
         func_vc = loc;
-        o(TRI_ENC_S(TRI_OP_STORE, loc, TRI_A0, TRI_S0, 2)); /* SW a0,loc(s0) sret 隐形指针 */
+        tri_store_s0(loc, TRI_A0, 2);             /* SW a0,loc(s0) 隐藏返回指针 */
         areg++;
     }
     while ((sym = sym->next) != NULL) {
         CType *type = &sym->type;
+        int is_struct = (type->t & VT_BTYPE) == VT_STRUCT;
         int size;
-        if (type->t & VT_ARRAY) { type = &char_pointer_type; }
-        if ((type->t & VT_BTYPE) == VT_STRUCT)
-          tcc_error("TriRV spike: struct param");
-        size = type_size(type, &align);
-        if (size > 9) size = 9;
-        if (areg >= 8)
-          tcc_error("TriRV spike: stack params");
-        loc -= 9;
-        param_addr = loc;
-        {
-            int pbt = type->t & VT_BTYPE;
-            if (pbt == VT_FLOAT || pbt == VT_DOUBLE || pbt == VT_LDOUBLE)
-              o(TRI_ENC_S(TRI_FSW_OP, param_addr, areg, TRI_S0, 3)); /* FSW faX,loc(s0) */
-            else
-              o(TRI_ENC_S(TRI_OP_STORE, param_addr, 10 + areg, TRI_S0, 2)); /* SW aX,loc(s0) */
+        if (type->t & VT_ARRAY) {
+            type = &char_pointer_type;
+            is_struct = 0;
         }
-        gfunc_set_param(sym, param_addr, 0);
+        size = type_size(type, &align);
+        if (is_struct) {
+            /* 按值传参：aN / 参数块槽里是源地址，逐 9-tryte 字拷入本地
+               副本。此后就是普通 struct 局部变量，修改与调用方隔离。 */
+            int csize = ((size + 8) / 9) * 9;
+            int src;
+            loc -= csize;
+            param_addr = loc;
+            if (areg < 8) {
+                src = 10 + areg;
+            } else {
+                tri_load_t6(TRI_T0, pidx * 9);
+                src = TRI_T0;
+            }
+            tri_copy_s0(param_addr, src, csize);
+            gfunc_set_param(sym, param_addr, 0);
+        } else {
+            int pbt = type->t & VT_BTYPE;
+            if (size > 9) size = 9;
+            loc -= 9;
+            param_addr = loc;
+            if (areg < 8) {
+                if (pbt == VT_FLOAT || pbt == VT_DOUBLE || pbt == VT_LDOUBLE)
+                    tri_fstore_s0(param_addr, areg);          /* FSW faX */
+                else
+                    tri_store_s0(param_addr, 10 + areg, 2);   /* SW aX */
+            } else {
+                /* 第 9 个及以后：参数块槽（块内索引=显式参数序号，不含
+                   隐藏 sret）。浮点也按 9-tryte raw 搬运，保位型。 */
+                tri_load_t6(TRI_T0, pidx * 9);
+                tri_store_s0(param_addr, TRI_T0, 2);
+            }
+            gfunc_set_param(sym, param_addr, 0);
+        }
         areg++;
+        pidx++;
     }
-    /* varargs：把剩余 a 寄存器落到最后一个具名参数之后的 9-tryte 槽。
-     * 参数按声明顺序向下排（&b = &a - 9），故首变参在 &last - 9；
-     * tccdefs.h 的 __trirv va_start/va_arg 按 9 向下步进。 */
+    /* 变参：调用方总建参数块并把 t6 指向显式参数 0。va_list 槽存首变参
+       地址 = t6 + nfixed*9；va_arg 取后 +9（与 trirv_cc 同向）。 */
     func_va_list_ofs = 0;
     num_va_regs = 0;
     if (func_var) {
-        int i, n = 8 - areg;
-        num_va_regs = n;
-        func_va_list_ofs = loc - 9;          /* 首变参槽 = &last - 9 */
-        for (i = 0; i < n; i++) {
-            loc -= 9;
-            o(TRI_ENC_S(TRI_OP_STORE, loc, 10 + areg + i, TRI_S0, 2));
+        int off = pidx * 9;
+        loc -= 9;
+        func_va_list_ofs = loc;
+        if (off <= TRI_IMM7_MAX)
+            TRI_ADDI(TRI_T0, TRI_T6, off);
+        else {
+            tri_load_imm_hw(TRI_T1, (unsigned __int128)off);
+            o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_T6,
+                        TRI_ADD_FUNCT, TRI_T0));
         }
+        tri_store_s0(func_va_list_ofs, TRI_T0, 2);
     }
 }
 
@@ -698,6 +837,11 @@ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret,
 {
     int align, size = type_size(vt, &align);
     *ret_align = 1; *regsize = 9;
+    /* 方言 ABI：所有 struct 返回一律 sret（隐藏 a0 指针），与 trirv_cc
+       的 FUNC_SRET 判定一致；不能因 size<=9 改走寄存器返回，否则两列
+       struct 返回 ABI 分叉。 */
+    if ((vt->t & VT_BTYPE) == VT_STRUCT)
+      return 0;
     if (size > XLEN)
       return 0;
     ret->t = vt->t & (VT_BTYPE | VT_UNSIGNED);
@@ -773,35 +917,109 @@ static void gcall_or_jmp(int docall)
 
 ST_FUNC void gfunc_call(int nb_args)
 {
-    int i;
-    if (nb_args > 8)
-      tcc_error("TriRV spike: stack args (>%d)", 8);
-    /* 实参依序装入 a0..a7：vrotb(i+1) 把深度 i 的 arg_{n-1-i} 转到栈顶，
-     * 装入它自己的寄存器 a_{n-1-i}（对齐 riscv64-gen.c 的 vrotb(i+1) 配
-     * info[n-1-i]）。坑实录：曾写 vrotb(ii+1)（ii=n-1-i）——弹出 arg_i
-     * 却装进 a_{n-1-i}，实参倒装（sub(10,4)→250=y−x 探针暴露）。 */
+    int i, s, abase = 0, hidden = 0, nreg, explicit_n, need_block, block_bytes = 0;
+    Sym *fs = vtop[-nb_args].type.ref;
+    int variadic = 0;
+    int *is_float = tcc_malloc((nb_args + 1) * sizeof(int));
+
+    if (fs) {
+        variadic = (fs->f.func_type == FUNC_ELLIPSIS);
+        if ((fs->type.t & VT_BTYPE) == VT_STRUCT) {
+            hidden = 1;                 /* 所有 struct 返回走隐藏 a0（sret） */
+            abase = 1;
+        }
+    }
+    nreg = 8 - abase;                   /* 显式实参的寄存器窗口 */
+    explicit_n = nb_args - hidden;
+    if (explicit_n < 0)
+        explicit_n = 0;
+    need_block = variadic || explicit_n > nreg;
+    block_bytes = need_block ? explicit_n * 9 : 0;
+
     for (i = 0; i < nb_args; i++) {
-        int ii = nb_args - 1 - i;                /* 本次装载 arg_ii */
+        int bt = vtop[-nb_args + 1 + i].type.t & VT_BTYPE;
+        is_float[i] = (bt == VT_FLOAT || bt == VT_DOUBLE || bt == VT_LDOUBLE);
+    }
+
+    /* 参数块放在当前 sp 之下；被调方帧继续向下，不会覆盖块。
+       实参按声明序求值/存放；块内索引=显式实参序号（不含隐藏 sret）。 */
+    if (block_bytes)
+        tri_sp_adjust(-block_bytes);
+
+    for (i = 0; i < nb_args; i++) {
+        int ii = nb_args - 1 - i;        /* 本次装载 arg_ii（逆序，隐藏 sret 最后） */
         int abt;
         vrotb(i + 1);
-        abt = vtop->type.t & VT_BTYPE;           /* 须在 vrotb 后读（顶=arg_ii） */
-        if (abt == VT_FLOAT || abt == VT_DOUBLE || abt == VT_LDOUBLE) {
-            /* 浮点实参 → fa_ii（gv 经 spill/reload 落位；TriRV 无 freg-freg
-               move，寄存器不符时由 tccgen 经内存搬运） */
-            gv(RC_F(ii));
+        abt = vtop->type.t & VT_BTYPE;
+        if (hidden && ii == 0) {
+            /* 隐藏 sret 指针最后装入 a0；此前其它实参已落块/寄存器。 */
+            gv(RC_R(0));
+            if (vtop->r != 0)
+                TRI_ADDI(TRI_A0, ireg(vtop->r), 0);
+        } else if (need_block) {
+            int slot = ii - hidden;
+            if (abt == VT_STRUCT) {
+                gaddrof();               /* struct 实参传地址 */
+                vtop->type.t = VT_PTR;   /* 让 gv 真正加载地址值 */
+                gv(RC_INT);
+                tri_store_sp(slot * 9, ireg(vtop->r));
+            } else if (is_float[ii]) {
+                int fr = (ii < 8) ? ii : -1;
+                gv(fr >= 0 ? RC_F(fr) : RC_FLOAT);
+                {
+                    int fidx = freg(vtop->r);
+                    if (slot * 9 <= TRI_IMM7_MAX)
+                        o(TRI_ENC_S(TRI_FSW_OP, slot * 9, fidx, TRI_SP, 3));
+                    else {
+                        tri_load_imm_hw(TRI_T1, (unsigned __int128)(slot * 9));
+                        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
+                                    TRI_ADD_FUNCT, TRI_T0));
+                        o(TRI_ENC_S(TRI_FSW_OP, 0, fidx, TRI_T0, 3));
+                    }
+                }
+            } else {
+                gv(RC_INT);
+                tri_store_sp(slot * 9, ireg(vtop->r));
+            }
         } else {
-            gv(RC_R(ii));
-            if (vtop->r != ii) {
-                /* gv 未落到目标寄存器：显式 mv */
-                TRI_ADDI(ireg(ii), ireg(vtop->r), 0);
-                vtop->r = ii;
+            if (abt == VT_STRUCT) {
+                gaddrof();
+                vtop->type.t = VT_PTR;   /* 让 gv 真正加载地址值 */
+                gv(RC_R(ii));
+                if (vtop->r != ii)
+                    TRI_ADDI(ireg(ii), ireg(vtop->r), 0);
+            } else if (is_float[ii]) {
+                gv(RC_F(ii));
+            } else {
+                gv(RC_R(ii));
+                if (vtop->r != ii)
+                    TRI_ADDI(ireg(ii), ireg(vtop->r), 0);
             }
         }
-        vrott(i + 1);           /* 逆旋转必须与 vrotb(i+1) 配对（vrott(ii+1) 会逐轮搅乱栈） */
+        vrott(i + 1);
     }
-    vrotb(nb_args + 1);                          /* 函数标记到顶 */
+
+    vrotb(nb_args + 1);                  /* 函数标记到顶 */
     save_regs(nb_args + 1);
+
+    if (need_block) {
+        /* 前 nreg 个显式实参从参数块装回 a/fa；sret 的 a0 已就位。 */
+        for (s = 0; s < nreg && s < explicit_n; s++) {
+            int abs = hidden + s;
+            if (is_float[abs])
+                o(TRI_ENC_I(TRI_FLW_OP, s * 9, TRI_SP, 1, abase + s));
+            else
+                tri_load_sp(10 + abase + s, s * 9);
+        }
+        TRI_ADDI(TRI_T6, TRI_SP, 0);     /* t6 = 参数块基址 */
+    }
+
     gcall_or_jmp(1);
+
+    if (block_bytes)
+        tri_sp_adjust(block_bytes);
+    tcc_free(is_float);
+
     vtop -= nb_args + 1;
 }
 
@@ -809,7 +1027,8 @@ ST_FUNC void gfunc_call(int nb_args)
 static void gen_opil(int op)
 {
     int a, b, d;
-    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
+    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST
+        && !(vtop->r & VT_BIGLIT)) {
         /* fc 必须按 int64 读：曾写 (int) 截断——VT_LLONG 常量如 2^32+1
            截成 1 误入 ADDI 融合（错误值差 2^32）。 */
         long long fc = (int64_t)vtop->c.i;
@@ -870,7 +1089,8 @@ static void gen_opil(int op)
        k>4096 编译期报错（NEG 门控）。方案 A ×2^k 路径（ADD 链/MUL/DIVU+
        floor 修正）整体退役。 */
     if ((op == TOK_SHL || op == TOK_SHR || op == TOK_SAR)
-        && (vtop[0].r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
+        && (vtop[0].r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST
+        && !(vtop[0].r & VT_BIGLIT)) {
         long long k = (int64_t)vtop[0].c.i;
         int uns = (op == TOK_SHR);
         if (k < 0 || k > 4096)
@@ -1160,11 +1380,14 @@ ST_FUNC void gen_increment_tcov(SValue *sv) { tcc_error("TriRV spike: tcov"); }
 ST_FUNC void gen_va_start(void)
 {
     vtop--;
-    vset(&char_pointer_type, VT_LOCAL, func_va_list_ofs);
+    /* 槽里存的是“首变参地址 = t6 + nfixed*9”这一指针值，必须按左值
+       加载（VT_LVAL）；用纯 VT_LOCAL 会得到槽自身的地址。 */
+    vset(&char_pointer_type, VT_LOCAL | VT_LVAL, func_va_list_ofs);
 }
 
-/* va_arg：ap 存的是首个未取变参的地址（向下增长）。
- *   r1 = *ap（结果左值地址）；*ap = r1 - 9；返回值按类型 t 从 r1 读。 */
+/* va_arg：ap 存的是首个未取变参的地址（参数块内正向增长，对齐
+ * trirv_cc）。r1 = *ap（结果左值地址）；*ap = r1 + 9；返回值按类型
+ * t 从 r1 读。 */
 ST_FUNC void gen_va_arg(CType *t)
 {
     int align, size = type_size(t, &align);
@@ -1175,7 +1398,7 @@ ST_FUNC void gen_va_arg(CType *t)
     r0 = ireg(gv(RC_INT));                 /* r0 = &ap（vtop 标记活跃） */
     r1 = get_reg(RC_INT);                  /* 当前变参地址（结果左值） */
     o(TRI_ENC_I(TRI_OP_LOAD, 0, r0, 2, ireg(r1)));       /* LW r1,0(r0) */
-    TRI_ADDI(TRI_T1, ireg(r1), -9);                       /* t1 = ap - 9（scratch） */
+    TRI_ADDI(TRI_T1, ireg(r1), 9);                        /* t1 = ap + 9（scratch） */
     o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_T1, r0, 2));        /* SW t1,0(r0) */
     vtop[0].r = r1 | VT_LVAL;              /* 结果 lvalue 最后落位 */
     vtop[0].type = *t;

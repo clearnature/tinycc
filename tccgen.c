@@ -2450,6 +2450,13 @@ static void gen_opic(int op)
     SValue *v2 = vtop;
     int t1 = v1->type.t & VT_BTYPE;
     int t2 = v2->type.t & VT_BTYPE;
+#ifdef TCC_TARGET_TRIRV
+    /* >2^64 的 45-trit 字面量不在 64-bit 常量槽里：一律回退运行时，
+       由后端 load() 物化 raw 字、ISA 的 45-trit 加减乘除/比较处理。
+       常量折叠不得读 c.i（那是侧表索引）。 */
+    if ((v1->r | v2->r) & VT_BIGLIT)
+        goto general_case;
+#endif
     int c1 = (v1->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
     int c2 = (v2->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
     uint64_t l1 = c1 ? value64(v1->c.i, v1->type.t) : 0;
@@ -3504,6 +3511,31 @@ static void gen_cast(CType *type)
 
     if (IS_ENUM(type->t) && type->ref->c < 0)
         tcc_error("cast to incomplete type");
+
+#ifdef TCC_TARGET_TRIRV
+    if ((vtop->r & VT_BIGLIT) && (vtop->r & VT_VALMASK) == VT_CONST) {
+        int bbt = type->t & VT_BTYPE;
+        unsigned __int128 w;
+        if (bbt == VT_BYTE || bbt == VT_BOOL) {
+            w = tri_biglit_get((int)vtop->c.i);
+            {
+                unsigned raw = (unsigned)(w % 243);
+                if (!(type->t & VT_UNSIGNED) && raw > 121)
+                    raw -= 243;
+                vtop->r &= ~VT_BIGLIT;
+                vtop->c.i = (int64_t)(int)raw;
+            }
+            vtop->type = *type;
+            return;
+        }
+        if (bbt != VT_FLOAT && bbt != VT_DOUBLE && bbt != VT_LDOUBLE) {
+            /* 9-tryte 容器/指针：45-trit raw 字不变，仅改类型 */
+            vtop->type = *type;
+            return;
+        }
+        tcc_error("TriRV: 45-trit literal to float conversion unsupported");
+    }
+#endif
 
     dbt = type->t & (VT_BTYPE | VT_UNSIGNED);
     sbt = vtop->type.t & (VT_BTYPE | VT_UNSIGNED);
@@ -6537,6 +6569,19 @@ ST_FUNC void unary(void)
         skip(')');
         break;
     }
+#ifdef TCC_TARGET_TRIRV
+    case TOK_CBIG:
+        /* 45-trit 字面量侧表索引；低 2 位带 u 后缀。raw 值由后端物化。 */
+        /* 方言 int/long/long long 同为 9 tryte；用 VT_INT 让 usual
+           arithmetic conversions 与同宽模型一致（否则 VT_LLONG 的
+           伪 rank 会把 unsigned int 比较/除法拖成有符号）。 */
+        t = VT_INT | ((tokc.i & 1) ? VT_UNSIGNED : 0);
+        type.t = t;
+        vsetc(&type, VT_CONST | VT_BIGLIT, &tokc);
+        vtop->c.i = (int64_t)(tokc.i >> 2);
+        next();
+        break;
+#endif
     case TOK_CUINT:
         t = VT_INT | VT_UNSIGNED;
         goto push_tokc;
@@ -8014,6 +8059,11 @@ static inline int64_t expr_const64(void)
 {
     int64_t c;
     expr_const1();
+#ifdef TCC_TARGET_TRIRV
+    if ((vtop->r & VT_BIGLIT) && (vtop->r & VT_VALMASK) == VT_CONST)
+        tcc_error("45-trit literal in integer constant expression unsupported"
+                  " (array size / case / enum)");
+#endif
     if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM | VT_NONCONST)) != VT_CONST)
         expect("constant expression");
     c = vtop->c.i;
@@ -9138,6 +9188,13 @@ static void tri_write_word45(unsigned char *ptr, int64_t val)
       v += (unsigned __int128)3486784401LL * 3486784401LL * 243;
     for (k = 0; k < 9; k++) { ptr[k] = (unsigned char)(v % 243); v /= 243; }
 }
+
+/* BIGLIT：值已在侧表里是 raw 45-trit 字，直接按 base-243 写 9 tryte。 */
+static void tri_write_word45_u128(unsigned char *ptr, unsigned __int128 v)
+{
+    int k;
+    for (k = 0; k < 9; k++) { ptr[k] = (unsigned char)(v % 243); v /= 243; }
+}
 /* short = 2 tryte = 10 trit，回绕在 3^10=59049（ternary-isa-design.md:430） */
 static void tri_write_short10(unsigned char *ptr, int64_t val)
 {
@@ -9163,6 +9220,10 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
     int size, align;
     Section *sec = p->sec;
     uint64_t val;
+#ifdef TCC_TARGET_TRIRV
+    int biginit = 0;
+    unsigned __int128 biginitv = 0;
+#endif
 
     dtype = *type;
     dtype.t &= ~VT_CONSTANT; /* need to do that to avoid false warning */
@@ -9196,6 +9257,11 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
         }
 
         ptr = sec->data + c;
+#ifdef TCC_TARGET_TRIRV
+        biginit = (vtop->r & VT_BIGLIT) && (vtop->r & VT_VALMASK) == VT_CONST;
+        if (biginit)
+            biginitv = tri_biglit_get((int)vtop->c.i);
+#endif
         val = vtop->c.i;
 
 	if ((vtop->r & (VT_SYM|VT_CONST)) == (VT_SYM|VT_CONST)
@@ -9255,18 +9321,30 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
             } else
             switch(bt) {
 	    case VT_BOOL:
+#ifdef TCC_TARGET_TRIRV
+                *(char *)ptr = biginit ? (biginitv != 0) : (val != 0);
+#else
 		*(char *)ptr = val != 0;
+#endif
                 break;
 	    case VT_BYTE:
 #if defined TCC_TARGET_TRIRV
-                *(unsigned char *)ptr = (unsigned char)(((val % 243) + 243) % 243); /* 1 tryte，mod-243 与 LB 符号扩展兼容 */
+                if (biginit)
+                    *(unsigned char *)ptr = (unsigned char)(biginitv % 243);
+                else
+                    *(unsigned char *)ptr = (unsigned char)(((val % 243) + 243) % 243); /* 1 tryte，mod-243 与 LB 符号扩展兼容 */
 #else
 		*(char *)ptr = val;
 #endif
 		break;
 	    case VT_SHORT:
 #if defined TCC_TARGET_TRIRV
-                tri_write_short10(ptr, val);
+                if (biginit) {
+                    unsigned __int128 v = biginitv % 59049;
+                    ((unsigned char *)ptr)[0] = (unsigned char)(v % 243);
+                    ((unsigned char *)ptr)[1] = (unsigned char)((v / 243) % 243);
+                } else
+                    tri_write_short10(ptr, val);
 #else
                 write16le(ptr, val);
 #endif
@@ -9305,6 +9383,8 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 	        if (vtop->r & VT_SYM)
 	          greloca(sec, vtop->sym, c, R_DATA_PTR, val);
 #if defined TCC_TARGET_TRIRV
+	        else if (biginit)
+	          tri_write_word45_u128(ptr, biginitv);
 	        else
 	          tri_write_word45(ptr, val);
 #else
@@ -9314,7 +9394,9 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 	        break;
             case VT_INT:
 #if defined TCC_TARGET_TRIRV
-                if (type->t & VT_TINT2)
+                if (biginit)
+                  tri_write_word45_u128(ptr, biginitv);
+                else if (type->t & VT_TINT2)
                   tri_write_tint2(ptr, val);   /* __tint2：4 tryte，mod 3^20（C2 方案 A） */
                 else
                   tri_write_word45(ptr, val);

@@ -43,6 +43,31 @@ ST_DATA int pp_expr;
 
 /* ------------------------------------------------------------------------- */
 
+#ifdef TCC_TARGET_TRIRV
+/* 45-trit 字面量侧表：CValue 只有 64-bit 槽，>2^64 的值存这里，
+ * token/SValue 只带索引（VT_BIGLIT），codegen 用 tri_load_imm_hw 物化。 */
+#define TRI_BIG_P45 ((unsigned __int128)3486784401ULL * 3486784401ULL * 243ULL)
+static unsigned __int128 *tri_big_tab;
+static int tri_big_n, tri_big_cap;
+
+ST_FUNC int tri_biglit_add(unsigned __int128 v)
+{
+    if (tri_big_n >= tri_big_cap) {
+        tri_big_cap = tri_big_cap ? tri_big_cap * 2 : 16;
+        tri_big_tab = tcc_realloc(tri_big_tab, tri_big_cap * sizeof(*tri_big_tab));
+    }
+    tri_big_tab[tri_big_n] = v;
+    return tri_big_n++;
+}
+
+ST_FUNC unsigned __int128 tri_biglit_get(int idx)
+{
+    if (idx < 0 || idx >= tri_big_n)
+        return 0;
+    return tri_big_tab[idx];
+}
+#endif
+
 static TokenSym *hash_ident[TOK_HASH_SIZE];
 static char token_buf[STRING_MAX_SIZE + 1];
 static CString cstr_buf;
@@ -545,6 +570,11 @@ ST_FUNC const char *get_tok_str(int v, CValue *cv)
         /* XXX: not quite exact, but only useful for testing  */
         sprintf(p, "%llu", (unsigned long long)cv->i);
         break;
+#ifdef TCC_TARGET_TRIRV
+    case TOK_CBIG:
+        sprintf(p, "<45-trit literal #%d>", (int)(cv->i >> 2));
+        break;
+#endif
     case TOK_LCHAR:
         cstr_ccat(&cstr_buf, 'L');
     case TOK_CCHAR:
@@ -1150,6 +1180,9 @@ static void tok_str_add2(TokenString *s, int t, CValue *cv)
     case TOK_CLONG:
     case TOK_CULONG:
 #endif
+#ifdef TCC_TARGET_TRIRV
+    case TOK_CBIG:
+#endif
         str[len++] = cv->tab[0];
         break;
     case TOK_PPNUM:
@@ -1228,6 +1261,9 @@ static inline void tok_get(int *t, const int **pp, CValue *cv)
     case TOK_CCHAR:
     case TOK_LCHAR:
     case TOK_LINENUM:
+#ifdef TCC_TARGET_TRIRV
+    case TOK_CBIG:
+#endif
         cv->i = *p++;
         break;
 #if LONG_SIZE == 4
@@ -2905,7 +2941,11 @@ static void parse_number(const char *p)
         }
     } else {
         unsigned long long n, n1;
-        int lcount, ucount, ov = 0;
+#if defined TCC_TARGET_TRIRV
+        unsigned __int128 w = 0;
+        int wov = 0;
+#endif
+        int lcount, ucount, usuf, ov = 0;
         const char *p1;
 
         /* integer number */
@@ -2929,11 +2969,19 @@ static void parse_number(const char *p)
                 t = t - '0';
             if (t >= b)
                 tcc_error("invalid digit");
+#if defined TCC_TARGET_TRIRV
+            if (wov || w > (TRI_BIG_P45 - 1 - (unsigned)t) / (unsigned)b)
+                wov = 1;
+            else
+                w = w * (unsigned)b + (unsigned)t;
+            n = (unsigned long long)w;
+#else
             n1 = n;
             n = n * b + t;
             /* detect overflow */
             if (n1 >= 0x1000000000000000ULL && n / b != n1)
                 ov = 1;
+#endif
         }
 
         /* Determine the characteristics (unsigned and/or 64bit) the type of
@@ -2958,6 +3006,7 @@ static void parse_number(const char *p)
                 break;
             }
         }
+        usuf = ucount;
 
         /* in #if/#elif expressions, all numbers have type (u)intmax_t anyway */
         if (pp_expr)
@@ -2994,6 +3043,15 @@ static void parse_number(const char *p)
 	if (ucount)
 	    ++tok; /* TOK_CU... */
         tokc.i = n;
+#if defined TCC_TARGET_TRIRV
+        if (wov)
+            tcc_error("integer constant exceeds 45-trit word (3^45)");
+        if (w > 0xFFFFFFFFFFFFFFFFULL) {
+            int idx = tri_biglit_add(w);
+            tok = TOK_CBIG;
+            tokc.i = ((uint64_t)idx << 2) | (usuf ? 1 : 0);
+        }
+#endif
     }
     if (ch)
         tcc_error("invalid number");

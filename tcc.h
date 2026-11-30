@@ -1060,6 +1060,10 @@ struct filespec {
                                 char/short stored in integer registers) */
 #define VT_NONCONST  0x1000  /* VT_CONST, but not an (C standard) integer
                                 constant expression */
+#ifdef TCC_TARGET_TRIRV
+#define VT_BIGLIT    0x2000  /* VT_CONST whose c.i is an index into the
+                                45-trit literal side table (value > 2^64) */
+#endif
 #define VT_MUSTBOUND 0x4000  /* bound checking must be done before
                                 dereferencing value */
 #define VT_BOUNDED   0x8000  /* value is bounded. The address of the
@@ -1223,8 +1227,16 @@ struct filespec {
 #define TOK_PPSTR   0xce /* preprocessor string */
 #define TOK_LINENUM 0xcf /* line number info */
 #define TOK_CCHAR8  0xd0 /* u8 character constant (C23), type unsigned char */
+#ifdef TCC_TARGET_TRIRV
+#define TOK_CBIG    0xd1 /* 45-trit integer literal, tokc.i = idx*4 + uns */
+#endif
 
+#ifdef TCC_TARGET_TRIRV
+#define TOK_HAS_VALUE(t) (((t) >= TOK_CCHAR && (t) <= TOK_LINENUM) \
+                          || (t) == TOK_CCHAR8 || (t) == TOK_CBIG)
+#else
 #define TOK_HAS_VALUE(t) (((t) >= TOK_CCHAR && (t) <= TOK_LINENUM) || (t) == TOK_CCHAR8)
+#endif
 
 #define TOK_EOF       (-1)  /* end of file */
 #define TOK_LINEFEED  10    /* line feed */
@@ -1787,6 +1799,8 @@ ST_FUNC void gen_tnot(void);                        /* __tint 一元非 */   /* 
 ST_FUNC void gen_opl(int op);
 ST_FUNC void gen_va_start(void);
 ST_FUNC void gen_va_arg(CType *t);
+ST_FUNC int tri_biglit_add(unsigned __int128 v);
+ST_FUNC unsigned __int128 tri_biglit_get(int idx);
 ST_FUNC void arch_transfer_ret_regs(int);
 ST_FUNC void gen_cvt_sxtw(void);
 ST_FUNC void gen_cvt_csti(int t);
