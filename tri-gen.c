@@ -244,6 +244,21 @@ ST_FUNC void gen_fill_nops(int bytes)
     while (bytes > 0) { TRI_NOP(); bytes -= 4; }
 }
 
+static void tri_load_imm_hw(unsigned hw, unsigned __int128 v);   /* 定义在下方 */
+
+/* 大帧偏移物化：T0 = s0 + off（off 超 ADDI 7-trit 窗口时用）。
+ * trirv_cc 后端同款分段装载；tri-tcc spike 原先直接报错。 */
+static int tri_local_base_large(int off)
+{
+    unsigned __int128 x = (unsigned __int128)(int64_t)off;
+    if ((int64_t)off < 0)
+        x += (__int128)3486784401LL * (__int128)3486784401LL * 243;  /* 3^45 */
+    tri_load_imm_hw(TRI_T1, x);
+    o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_S0,
+                TRI_ADD_FUNCT, TRI_T0));              /* ADD t0, s0, t1 */
+    return TRI_T0;
+}
+
 /* ---- 地址准备：返回基址寄存器（TriRV 号），*fc 出参最终偏移 ---- */
 static int tri_addr_base(SValue *sv, int forstore, int *fc)
 {
@@ -256,9 +271,23 @@ static int tri_addr_base(SValue *sv, int forstore, int *fc)
         return TRI_T0;
     }
     if (v == VT_LOCAL) {
-        if (*fc < -TRI_IMM7_MAX || *fc > TRI_IMM7_MAX)
-          tcc_error("TriRV spike: frame offset %d too large", *fc);
+        if (*fc < -TRI_IMM7_MAX || *fc > TRI_IMM7_MAX) {
+            (void)tri_local_base_large(*fc);
+            *fc = 0;
+            return TRI_T0;
+        }
         return TRI_S0;
+    }
+    if (v == VT_LLOCAL) {
+        /* 栈槽里存的是目标指针（tcc 的“局部变量的地址在栈上”形态）：
+         * 先取指针，再由调用方加目标偏移。大偏移走物化基址。 */
+        if (*fc < -TRI_IMM7_MAX || *fc > TRI_IMM7_MAX)
+            (void)tri_local_base_large(*fc);
+        else
+            o(TRI_ENC_I(TRI_OP_LOAD, *fc, TRI_S0, 2, TRI_T0));  /* LW t0, fc(s0) */
+        o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_T0, 2, TRI_T0));        /* LW t0, 0(t0) */
+        *fc = 0;
+        return TRI_T0;
     }
     if (v < VT_CONST) {
         *fc = 0;                 /* spike：寄存器带偏移 UNSUPPORTED */
@@ -613,7 +642,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     sym = func_type->ref;
     loc = -18;
     func_sub_sp_offset = ind;
-    ind += 5 * 4;                                /* 预留 5 槽（epilog 回填） */
+    ind += 20 * 4;                               /* 预留 20 槽（epilog 回填；大帧物化需要） */
 
     if (type_size(&func_vt, &align) > XLEN) {
         loc -= 9;
@@ -677,11 +706,26 @@ ST_FUNC void gfunc_epilog(void)
 
     saved_ind = ind;
     ind = func_sub_sp_offset;
-    TRI_ADDI(TRI_SP, TRI_SP, -d);                          /* addi sp,sp,-d */
-    o(TRI_ENC_S(TRI_OP_STORE, d - 9, TRI_RA, TRI_SP, 2));  /* SW ra,d-9(sp) */
-    o(TRI_ENC_S(TRI_OP_STORE, d - 18, TRI_S0, TRI_SP, 2)); /* SW s0,d-18(sp) */
-    TRI_ADDI(TRI_S0, TRI_SP, d);                           /* addi s0,sp,d */
-    TRI_NOP();
+    int pstart = ind;
+    if (d <= TRI_IMM7_MAX) {
+        TRI_ADDI(TRI_SP, TRI_SP, -d);                          /* addi sp,sp,-d */
+        o(TRI_ENC_S(TRI_OP_STORE, d - 9, TRI_RA, TRI_SP, 2));  /* SW ra,d-9(sp) */
+        o(TRI_ENC_S(TRI_OP_STORE, d - 18, TRI_S0, TRI_SP, 2)); /* SW s0,d-18(sp) */
+        TRI_ADDI(TRI_S0, TRI_SP, d);                           /* addi s0,sp,d */
+    } else {
+        /* 大帧：d 超出 ADDI 7-trit 窗，物化到 T1 再算地址 */
+        tri_load_imm_hw(TRI_T1, (unsigned __int128)d);          /* t1 = d */
+        o(TRI_ENC_R(TRI_SUB_OP, TRI_SUB_FUNCT2, TRI_T1, TRI_SP,
+                    TRI_SUB_FUNCT, TRI_SP));                    /* sub sp,sp,t1 */
+        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
+                    TRI_ADD_FUNCT, TRI_T0));                    /* t0 = sp + d = old sp */
+        TRI_ADDI(TRI_T0, TRI_T0, -9);
+        o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_RA, TRI_T0, 2));       /* sw ra,0(t0) */
+        TRI_ADDI(TRI_T0, TRI_T0, -9);
+        o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_S0, TRI_T0, 2));       /* sw s0,0(t0) */
+        TRI_ADDI(TRI_S0, TRI_T0, 18);                           /* s0 = old sp */
+    }
+    while (ind - pstart < 20 * 4) TRI_NOP();
     ind = saved_ind;
 }
 

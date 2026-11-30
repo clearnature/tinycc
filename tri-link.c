@@ -113,13 +113,44 @@ static addr_t tri_sym_final(TCCState *s1, int symidx, int for_data)
     return tri_get_section_base(s1, sec) + es->st_value;
 }
 
+/* 快照索引是否已落成定义（非 UNDEF/COMMON）。静态函数的前向声明会在
+ * 补丁创建时留下 UNDEF 符号索引；定义可能**另起**一个已定义符号，此时
+ * 不能盲信快照，必须按名回退——否则 static 前向声明函数被误报 unresolved
+ * （最小复现：static void foo(); main 调用; static void foo(){}）。 */
+static int tri_sym_defined(TCCState *s1, int idx)
+{
+    ElfW(Sym) *es;
+    if (idx <= 0 || (unsigned)idx >= s1->symtab->data_offset / sizeof(ElfW(Sym)))
+        return 0;
+    es = (ElfW(Sym) *)s1->symtab->data + idx;
+    return es->st_shndx != SHN_UNDEF && es->st_shndx != SHN_COMMON;
+}
+
+/* 按名找“已定义”符号：同名可能有 UNDEF 声明条目与定义条目两条；
+ * find_elf_sym 返回链上第一个，可能仍是 UNDEF。这里优先定义条目。 */
+static int tri_find_defined_sym(TCCState *s1, const char *name)
+{
+    int n = s1->symtab->data_offset / sizeof(ElfW(Sym));
+    ElfW(Sym) *syms = (ElfW(Sym) *)s1->symtab->data;
+    const char *str = (const char *)s1->symtab->link->data;
+    int fallback = 0;
+    for (int i = 1; i < n; i++) {
+        if (!syms[i].st_name || strcmp(str + syms[i].st_name, name))
+            continue;
+        if (tri_sym_defined(s1, i)) return i;
+        if (!fallback) fallback = i;
+    }
+    return fallback;
+}
+
 /* 补丁符号解析：优先 elf_idx（补丁创建时快照，Sym 尚存活、索引精确），
-   未定义过的按名查 symtab（extern 声明在先、定义在后续 TU——声明 Sym 的
-   c 恒 0，跨 TU 解析靠名字）。均落空 → unresolved（对齐链接器语义）。 */
+   快照未定义或缺失时按名查 symtab（extern 声明在先、定义在后续 TU——
+   声明 Sym 的 c 恒 0，跨 TU 解析靠名字）。均落空 → unresolved。 */
 static addr_t tri_patch_symbol(TCCState *s1, const char *name, int elf_idx)
 {
-    int idx = (elf_idx > 0) ? elf_idx
-            : (name ? find_elf_sym(s1->symtab, name) : 0);
+    int idx = tri_sym_defined(s1, elf_idx) ? elf_idx
+            : (name ? tri_find_defined_sym(s1, name) : 0);
+    if (idx > 0 && !tri_sym_defined(s1, idx)) idx = 0;
     if (idx <= 0) {
         /* 链接器内建符号白名单（tri_sym_final 同款）：__tri_syscall 的
            extern 声明可能被 symtab 剪枝（idx<=0 走到这里）——按名直解。 */
