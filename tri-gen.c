@@ -279,13 +279,18 @@ static int tri_addr_base(SValue *sv, int forstore, int *fc)
         return TRI_S0;
     }
     if (v == VT_LLOCAL) {
-        /* 栈槽里存的是目标指针（tcc 的“局部变量的地址在栈上”形态）：
-         * 先取指针，再由调用方加目标偏移。大偏移走物化基址。 */
-        if (*fc < -TRI_IMM7_MAX || *fc > TRI_IMM7_MAX)
+        /* 栈槽里存的是目标指针（tcc 的“局部变量的地址在栈上”形态）。
+         * 这里只做一次指针加载，得到目标地址；对目标的值加载/存储由
+         * 调用方（load/store）在 base+fc 上完成。坑实录：曾在此多做一次
+         * LW t0,0(t0)，于是调用方又加载一次——结构体指针成员访问多解
+         * 一层引用（md->b 读成 md->b->k），tricpp 方法体全挂。
+         * 大偏移：先把 s0+fc 物化进 t0，再 LW t0,0(t0) 取指针。 */
+        if (*fc < -TRI_IMM7_MAX || *fc > TRI_IMM7_MAX) {
             (void)tri_local_base_large(*fc);
-        else
+            o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_T0, 2, TRI_T0));    /* LW t0, 0(t0) */
+        } else {
             o(TRI_ENC_I(TRI_OP_LOAD, *fc, TRI_S0, 2, TRI_T0));  /* LW t0, fc(s0) */
-        o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_T0, 2, TRI_T0));        /* LW t0, 0(t0) */
+        }
         *fc = 0;
         return TRI_T0;
     }
@@ -672,8 +677,20 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         gfunc_set_param(sym, param_addr, 0);
         areg++;
     }
+    /* varargs：把剩余 a 寄存器落到最后一个具名参数之后的 9-tryte 槽。
+     * 参数按声明顺序向下排（&b = &a - 9），故首变参在 &last - 9；
+     * tccdefs.h 的 __trirv va_start/va_arg 按 9 向下步进。 */
     func_va_list_ofs = 0;
     num_va_regs = 0;
+    if (func_var) {
+        int i, n = 8 - areg;
+        num_va_regs = n;
+        func_va_list_ofs = loc - 9;          /* 首变参槽 = &last - 9 */
+        for (i = 0; i < n; i++) {
+            loc -= 9;
+            o(TRI_ENC_S(TRI_OP_STORE, loc, 10 + areg + i, TRI_S0, 2));
+        }
+    }
 }
 
 ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret,
@@ -699,7 +716,7 @@ ST_FUNC void gfunc_epilog(void)
 
     d = ((-loc + 8) / 9) * 9;                    /* 9-tryte 对齐帧大小 */
 
-    TRI_ADDI(TRI_SP, TRI_S0, num_va_regs * 9);            /* addi sp,s0,varest */
+    TRI_ADDI(TRI_SP, TRI_S0, 0);                          /* sp = s0（旧 sp）；varargs 槽已在帧内 */
     o(TRI_ENC_I(TRI_OP_LOAD, -9, TRI_S0, 2, TRI_RA));     /* LW ra,-9(s0) */
     o(TRI_ENC_I(TRI_OP_LOAD, -18, TRI_S0, 2, TRI_S0));    /* LW s0,-18(s0) */
     TRI_JALR(0, TRI_RA);                                   /* ret */
@@ -1138,7 +1155,31 @@ ST_FUNC void gen_cvt_ftof(int dt)
 ST_FUNC void gen_cvt_sxtw(void) { /* 45-trit 单宽，无 32→64 问题：no-op */ }
 ST_FUNC void gen_cvt_csti(int t) { tcc_error("TriRV spike: gen_cvt_csti"); }
 ST_FUNC void gen_increment_tcov(SValue *sv) { tcc_error("TriRV spike: tcov"); }
-ST_FUNC void gen_va_start(void) { tcc_error("TriRV spike: varargs"); }
+/* va_start：vtop 为 ap 左值、其下为 last；丢掉 last，把“首变参槽地址”
+ * （序言 spill 区首槽，func_va_list_ofs）作为 char* 值存回 ap。 */
+ST_FUNC void gen_va_start(void)
+{
+    vtop--;
+    vset(&char_pointer_type, VT_LOCAL, func_va_list_ofs);
+}
+
+/* va_arg：ap 存的是首个未取变参的地址（向下增长）。
+ *   r1 = *ap（结果左值地址）；*ap = r1 - 9；返回值按类型 t 从 r1 读。 */
+ST_FUNC void gen_va_arg(CType *t)
+{
+    int align, size = type_size(t, &align);
+    int r0, r1, r2;
+    (void)size; (void)align;               /* 槽固定 9 tryte；对齐 1 */
+    gaddrof();                             /* vtop = va_list 变量的地址 */
+    vtop->type.t = VT_PTR;
+    r0 = ireg(gv(RC_INT));                 /* r0 = &ap（vtop 标记活跃） */
+    r1 = get_reg(RC_INT);                  /* 当前变参地址（结果左值） */
+    o(TRI_ENC_I(TRI_OP_LOAD, 0, r0, 2, ireg(r1)));       /* LW r1,0(r0) */
+    TRI_ADDI(TRI_T1, ireg(r1), -9);                       /* t1 = ap - 9（scratch） */
+    o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_T1, r0, 2));        /* SW t1,0(r0) */
+    vtop[0].r = r1 | VT_LVAL;              /* 结果 lvalue 最后落位 */
+    vtop[0].type = *t;
+}
 ST_FUNC void gen_clear_cache(void) { /* no-op */ }
 ST_FUNC void gen_vla_sp_save(int addr) { tcc_error("TriRV spike: VLA"); }
 ST_FUNC void gen_vla_sp_restore(int addr) { tcc_error("TriRV spike: VLA"); }

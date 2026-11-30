@@ -4189,6 +4189,13 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
         "#include <tccdefs.h>\n" /* load at runtime */
 #endif
         , -1);
+#ifdef TCC_TARGET_TRIRV
+      /* TriRV 的 va_start/va_arg 是编译器内建 token（tcctok.h TRIRV），
+         由 tri-gen 按 9-tryte 槽 ABI 生成；tccdefs 的通用分支在此目标
+         不适用，显式清掉宏，避免宏先于 token 展开。 */
+      cstr_cat(cs, "#undef __builtin_va_start\n"
+                   "#undef __builtin_va_arg\n", -1);
+#endif
     }
     cstr_printf(cs, "#define __BASE_FILE__ \"%s\"\n", file->filename);
 }

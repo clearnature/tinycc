@@ -245,6 +245,7 @@
      DEF(TOK_builtin_va_start, "__builtin_va_start")
 #elif defined TCC_TARGET_TRIRV
      DEF(TOK_builtin_va_start, "__builtin_va_start")
+     DEF(TOK_builtin_va_arg, "__builtin_va_arg")
 #endif
 
 /* atomic operations */

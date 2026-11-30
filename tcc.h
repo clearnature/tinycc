@@ -1786,6 +1786,7 @@ ST_FUNC void gen_opit(int op);                      /* __tint 二元运算分派
 ST_FUNC void gen_tnot(void);                        /* __tint 一元非 */   /* R 值窄化 mod-243/59049（gen_cast 用） */
 ST_FUNC void gen_opl(int op);
 ST_FUNC void gen_va_start(void);
+ST_FUNC void gen_va_arg(CType *t);
 ST_FUNC void arch_transfer_ret_regs(int);
 ST_FUNC void gen_cvt_sxtw(void);
 ST_FUNC void gen_cvt_csti(int t);

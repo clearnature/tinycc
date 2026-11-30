@@ -5657,6 +5657,15 @@ the_end:
         if ((t & (VT_DEFSIGN|VT_BTYPE)) == VT_BYTE && !(t & VT_BINT))
             t |= VT_UNSIGNED;
     }
+#ifdef TCC_TARGET_TRIRV
+    /* 方言 ABI §4（trirv-unified-memory-abi.md）：char 占 1，其余占 9。
+       tri-tcc 原先沿用上游 short=2 tryte（10 trit），与 trirv_cc 的
+       short≡int（45 trit 单宽）分歧，是第二列最后一个数据模型缺口。
+       源码级 short/short int 一律提升为 int；冲突检查（long short 等）
+       在循环内已完成。_BitInt 容器不走此路径。 */
+    if ((t & VT_BTYPE) == VT_SHORT && !(t & VT_BINT))
+        t = (t & ~VT_BTYPE) | VT_INT;
+#endif
     /* VT_LONG is used just as a modifier for VT_INT / VT_LLONG */
     bt = t & (VT_BTYPE|VT_LONG);
     if (bt == VT_LONG)
@@ -7061,6 +7070,27 @@ ST_FUNC void unary(void)
         gen_builtin_tri_lit(expr_const());
         skip(')');
         break;
+    case TOK_builtin_va_start:
+        /* TriRV：参数槽 9 tryte、向下排；gen_va_start 把首变参槽地址
+           （序言 spill 区）写入 va_list。 */
+        parse_builtin_params(0, "ee");
+        r = vtop->r & VT_VALMASK;
+        if (r == VT_LLOCAL) r = VT_LOCAL;
+        if (r != VT_LOCAL)
+            tcc_error("__builtin_va_start expects a local variable");
+        gen_va_start();
+        vstore();
+        break;
+    case TOK_builtin_va_arg: {
+        /* 取一个变参：ap 指向首个未取槽（9 tryte），取后 ap 下移 9。
+           后端口 gen_va_arg 生成 LW/SW/ADDI，语义不依赖源码宏。 */
+        parse_builtin_params(0, "et");
+        type = vtop->type;
+        vpop();
+        gen_va_arg(&type);
+        vtop->type = type;
+        break;
+    }
 #endif
 #ifdef TCC_TARGET_RISCV64
     case TOK_builtin_va_start:
