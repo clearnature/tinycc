@@ -130,6 +130,9 @@ static void TRI_SNEZ(unsigned rd)     { o(TRI_ENC_R(TRI_SLTU_OP, TRI_SLTU_FUNCT2
 
 ST_FUNC void tri_add_patch(int kind, int text_off, Sym *sym, int addend, unsigned rd)
 {
+    /* 与上游 greloca 的 nocode_wanted 守卫对齐：死代码 o() 未发射，
+     * text_off（ind-4/ind-8）会指向上一槽，登记即污染 return 跳转。 */
+    if (nocode_wanted) return;
     if (!(NTP & 15)) TRI_PATCHES = tcc_realloc(TRI_PATCHES, (NTP + 16) * sizeof *TRI_PATCHES);
     TRI_PATCHES[NTP].text_off = text_off;
     TRI_PATCHES[NTP].kind = kind;
@@ -311,6 +314,7 @@ static void tri_check_off(int fc)
 /* 无 Sym 的补丁（rodata 常量池等编译期已建 elf 条目的场合） */
 ST_FUNC void tri_add_patch_idx(int kind, int text_off, int elf_idx, int addend, unsigned rd)
 {
+    if (nocode_wanted) return;
     if (!(NTP & 15)) TRI_PATCHES = tcc_realloc(TRI_PATCHES, (NTP + 16) * sizeof *TRI_PATCHES);
     TRI_PATCHES[NTP].text_off = text_off;
     TRI_PATCHES[NTP].kind = kind;
