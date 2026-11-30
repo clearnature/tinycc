@@ -3533,7 +3533,10 @@ static void gen_cast(CType *type)
             vtop->type = *type;
             return;
         }
-        tcc_error("TriRV: 45-trit literal to float conversion unsupported");
+        /* 浮点目标：先把 BIGLIT 物化成整数寄存器（raw 45-trit），
+           清掉 BIGLIT 后走常规 gen_cvt_itof（FCVT.F）路径。 */
+        vtop->type.t = VT_INT;
+        gv(RC_INT);
     }
 #endif
 
@@ -5236,6 +5239,12 @@ do_decl:
                                   get_tok_str(v, NULL));
                     }
                     if (tok == ':') {
+#ifdef TCC_TARGET_TRIRV
+                        /* C 子集口径（对齐 trirv_cc）：位域是二进制字段语义，
+                           三进制字没有无歧义映射；明确拒绝，不静默错值。 */
+                        tcc_error("TriRV: bit-fields are not supported"
+                                  " (use explicit int fields)");
+#endif
                         next();
                         bit_size = expr_const();
                         /* XXX: handle v = 0 case for messages */
@@ -5446,6 +5455,11 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             break;
         case TOK_BITINT:
         {
+#ifdef TCC_TARGET_TRIRV
+            /* 方言 C 子集不含 _BitInt（trirv_cc parse 层拒绝）；上游的
+               bit 宽度窄化/容器假设在 45-trit 上无定义，明确拒绝。 */
+            tcc_error("TriRV: _BitInt is not supported");
+#endif
             /* C23 _BitInt(N).  N <= 64 only: the value is represented by the
                smallest standard integer type that holds N bits, which gives
                the size C23 requires, and bitint_narrow() truncates results
