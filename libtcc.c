@@ -189,7 +189,7 @@ ST_FUNC char *pstrncpy(char *out, size_t buf_size, const char *s, size_t num)
 {
     if (num >= buf_size)
         num = buf_size - 1;
-    memcpy(out, s, num);
+    memcpy(out, s, num * sizeof(char));
     out[num] = '\0';
     return out;
 }
@@ -233,7 +233,7 @@ static void tcc_set_str(char **pp, const char *str)
 static void tcc_concat_str(char **pp, const char *str, int sep)
 {
     int l = *pp ? strlen(*pp) + !!sep : 0;
-    *pp = tcc_realloc(*pp, l + strlen(str) + 1);
+    *pp = tcc_realloc(*pp, (l + strlen(str) + 1) * sizeof(char));
     if (l && sep) ((*pp)[l - 1] = sep);
     strcpy(*pp + l, str);
 }
@@ -313,7 +313,7 @@ PUB_FUNC void *tcc_mallocz(unsigned long size)
 PUB_FUNC char *tcc_strdup(const char *str)
 {
     char *ptr;
-    ptr = tcc_malloc(strlen(str) + 1);
+    ptr = tcc_malloc((strlen(str) + 1) * sizeof(char));
     strcpy(ptr, str);
     return ptr;
 }
@@ -744,7 +744,7 @@ ST_FUNC void tcc_open_bf(TCCState *s1, const char *filename, int initlen)
     BufferedFile *bf;
     int buflen = initlen ? initlen : IO_BUF_SIZE;
 
-    bf = tcc_mallocz(sizeof(BufferedFile) + buflen);
+    bf = tcc_mallocz(sizeof(BufferedFile) + buflen * sizeof(char));
     bf->buf_ptr = bf->buffer;
     bf->buf_end = bf->buffer + initlen;
     bf->buf_end[0] = CH_EOB; /* put eob symbol */
@@ -818,14 +818,16 @@ static int tcc_compile(TCCState *s1, int filetype, const char *str, int fd)
         if (fd == -1) {
             int len = strlen(str);
             tcc_open_bf(s1, "<string>", len);
-            memcpy(file->buffer, str, len);
+            memcpy(file->buffer, str, len * sizeof(char));
         } else {
             tcc_open_bf(s1, str, 0);
             file->fd = fd;
         }
-
         preprocess_start(s1, filetype);
         tccgen_init(s1);
+#ifdef TCC_TARGET_TRIRV
+        tri_lang_mode_reset();   /* 每 TU 重新判定 binary-int（__TRIRV_NO_BINARY_INT__ 不跨 TU） */
+#endif
 
         if (s1->output_type == TCC_OUTPUT_PREPROCESS) {
             tcc_preprocess(s1);
@@ -994,8 +996,9 @@ LIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)
         return 0;
     }
 
-    if (!s->nostdlib_paths)
+    if (!s->nostdlib_paths) {
         tcc_add_library_path(s, CONFIG_TCC_LIBPATHS);
+    }
 
 #ifdef TCC_TARGET_PE
 # ifdef TCC_IS_NATIVE
@@ -1589,6 +1592,7 @@ enum {
     TCC_OPTION_nostdinc,
     TCC_OPTION_nostdlib,
     TCC_OPTION_print_search_dirs,
+    TCC_OPTION_print_target_info,
     TCC_OPTION_rdynamic,
     TCC_OPTION_pthread,
     TCC_OPTION_run,
@@ -1676,6 +1680,7 @@ static const TCCOption tcc_options[] = {
     { "nostdinc", TCC_OPTION_nostdinc, 0 },
     { "nostdlib", TCC_OPTION_nostdlib, 0 },
     { "print-search-dirs", TCC_OPTION_print_search_dirs, 0 },
+    { "print-target-info", TCC_OPTION_print_target_info, 0 },
     { "w", TCC_OPTION_w, 0 },
     { "E", TCC_OPTION_E, 0},
     { "M", TCC_OPTION_M, 0},
@@ -1849,7 +1854,7 @@ static void insert_args(TCCState *s1, char ***pargv, int *pargc, int optind, con
 
 static void args_parser_add_file(TCCState *s, const char* filename, int filetype)
 {
-    struct filespec *f = tcc_malloc(sizeof *f + strlen(filename));
+    struct filespec *f = tcc_malloc(sizeof *f + (strlen(filename) + 1) * sizeof(char));
     f->type = filetype;
     strcpy(f->name, filename);
     dynarray_add(&s->files, &s->nb_files, f);
@@ -1953,13 +1958,15 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             if (!strstart(p1, &r1))
                 continue;
             optarg = r1;
-            if (popt->flags & TCC_OPTION_HAS_ARG) {
-                if (*r1 == '\0' && !(popt->flags & TCC_OPTION_NOSEP)) {
+            /* binary_c profile：显式 int 转换，避免 _BinChar/_BinInt 混合
+               比较走未定义路径。 */
+            if (((int)popt->flags & TCC_OPTION_HAS_ARG) != 0) {
+                if ((int)*r1 == 0 && !((int)popt->flags & TCC_OPTION_NOSEP)) {
                     if (optind >= argc)
                         return tcc_error_noabort("argument to '%s' is missing", r);
                     optarg = argv[optind++];
                 }
-            } else if (*r1 != '\0')
+            } else if ((int)*r1 != 0)
                 continue;
             break;
         }
@@ -2252,6 +2259,9 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             goto extra_action;
         case TCC_OPTION_print_search_dirs:
             x = OPT_PRINT_DIRS;
+            goto extra_action;
+        case TCC_OPTION_print_target_info:
+            x = OPT_PRINT_TARGET;
             goto extra_action;
         case TCC_OPTION_impdef:
             x = OPT_IMPDEF;

@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <limits.h>
 /* gnu headers use to #define __attribute__ to empty for non-gcc compilers */
 #ifdef __TINYC__
 # undef __attribute__
@@ -336,6 +337,7 @@ extern long double strtold (const char *__nptr, char **__endptr);
 
 #include "libtcc.h"
 #include "elf.h"
+#include "tri-wide.h"
 #include "stab.h"
 #include "dwarf.h"
 
@@ -363,6 +365,28 @@ extern long double strtold (const char *__nptr, char **__endptr);
 # define static
 # define inline
 #endif
+
+/* -------------------------------------------- */
+/* 目标描述（进制中立）
+ *
+ * 通用层只应通过本描述符查询「字宽/地址单位/对齐/字符宽度/栈方向」，
+ * 而不是假定 8-bit byte / 64-bit word。当前 TriRV 后端填充它；
+ * 后续 P2（常量模型）/P4（writer）/P5（显式字段类型）继续在此扩展。
+ * 编译期宏仍是 #if 的唯一可用形式，运行期代码用 tri_target 查询。 */
+typedef struct TargetInfo {
+    int radix;               /* 2 / 3 */
+    int word_trits;          /* 原生字宽（trit；二进制目标填 bit） */
+    int unit_trits;          /* 地址单位宽度（tryte=5 trit / byte=8 bit） */
+    int units_per_word;      /* 45/5=9 / 64/8=8 */
+    int addr_unit_trits;     /* 一个地址单位含多少 trit/bit */
+    int char_trits;          /* char 宽度（TriRV=1 tryte） */
+    int char_bits_view;      /* octet 视图：8 */
+    int ptr_size, short_size, int_size, long_size, llong_size;
+    int long_double_size, long_double_align, max_align;
+    int char_is_unsigned;
+    int stack_grows_up;      /* TriRV=1；RISC-V=0 */
+    int stack_base;          /* 向上栈基址（tryte） */
+} TargetInfo;
 
 /* -------------------------------------------- */
 /* include the target specific definitions */
@@ -505,36 +529,34 @@ typedef struct SValue {
 
 } SValue;
 
-/* symbol attributes */
+/* symbol attributes（P6/T6b：不用位域，TriRV 方言无位域） */
 struct SymAttr {
-    unsigned short
-    aligned     : 5, /* alignment as log2+1 (0 == unspecified) */
-    packed      : 1,
-    weak        : 1,
-    visibility  : 2,
-    dllexport   : 1,
-    nodecorate  : 1,
-    dllimport   : 1,
-    addrtaken   : 1,
-    nodebug     : 1,
-    deprecated  : 1, /* [[deprecated]] / attribute((deprecated)) */
-    alignas_spec: 1; /* 'aligned' came from an alignas specifier, not from
-                        __attribute__((aligned)), which matters because only
-                        the specifier form may not weaken the alignment */
+    unsigned aligned;      /* alignment as log2+1 (0 == unspecified) */
+    unsigned packed;
+    unsigned weak;
+    unsigned visibility;
+    unsigned dllexport;
+    unsigned nodecorate;
+    unsigned dllimport;
+    unsigned addrtaken;
+    unsigned nodebug;
+    unsigned deprecated;   /* [[deprecated]] / attribute((deprecated)) */
+    unsigned alignas_spec; /* 'aligned' came from an alignas specifier, not from
+                              __attribute__((aligned)), which matters because only
+                              the specifier form may not weaken the alignment */
 };
 
 /* function attributes or temporary attributes for parsing */
 struct FuncAttr {
-    unsigned
-    func_call   : 3, /* calling convention (0..5), see below */
-    func_type   : 2, /* FUNC_OLD/NEW/ELLIPSIS */
-    func_noreturn : 1, /* attribute((noreturn)) */
-    func_ctor   : 1, /* attribute((constructor)) */
-    func_dtor   : 1, /* attribute((destructor)) */
-    func_args   : 8, /* PE __stdcall args */
-    func_alwinl : 1, /* always_inline */
-    func_nodiscard : 1, /* [[nodiscard]] / attribute((warn_unused_result)) */
-    xxxx        : 14;
+    unsigned func_call;      /* calling convention (0..5), see below */
+    unsigned func_type;      /* FUNC_OLD/NEW/ELLIPSIS */
+    unsigned func_noreturn;  /* attribute((noreturn)) */
+    unsigned func_ctor;      /* attribute((constructor)) */
+    unsigned func_dtor;      /* attribute((destructor)) */
+    unsigned func_args;      /* PE __stdcall args */
+    unsigned func_alwinl;    /* always_inline */
+    unsigned func_nodiscard; /* [[nodiscard]] / attribute((warn_unused_result)) */
+    unsigned xxxx;
 };
 
 /* symbol management */
@@ -557,6 +579,10 @@ typedef struct Sym {
         int *d; /* define token stream */
         struct Sym *cleanup_func;
     };
+    /* TriRV P2b：enum 大值在 BIGLIT 侧表，索引存这里（-1=小值走 enum_val）。
+       放在 union 外，避免与 enum_val 叠写。 */
+    int enum_big;
+    int enum_big_uns;
 
     CType type; /* associated type */
     union {
@@ -740,9 +766,9 @@ struct sym_attr {
     unsigned plt_offset;
     int plt_sym;
     int dyn_index;
-    unsigned char linker_sym:1;
+    unsigned char linker_sym;
 #ifdef TCC_TARGET_ARM
-    unsigned char plt_thumb_stub:1;
+    unsigned char plt_thumb_stub;
 #endif
 };
 
@@ -1117,6 +1143,20 @@ struct filespec {
 #define BIT_SIZE(t) (((t) >> (VT_STRUCT_SHIFT + 6)) & 0x3f)
 #define VT_BINT         0x08000000
 #define VT_BINT_W(n)    (((unsigned)((n) == 64 ? 0 : (n)) & 0x3f) << VT_STRUCT_SHIFT)
+/* TriRV P5：_TritInt(N)。bit28 作类型标志（struct-mask 内未用值，
+ * 不与 VT_UNION/VT_ENUM/VT_ASM 的 1..6 碰撞）；N+8 存 6 位宽域。 */
+#define VT_TRITN        0x10000000
+#define VT_TRITN_W(n)   ((((unsigned)(n) + 8) & 0x3f) << VT_STRUCT_SHIFT)
+#define IS_TRITN(t)     (((t) & VT_TRITN) != 0)
+#define TRITN_WIDTH(t)  ((((unsigned)(t) >> VT_STRUCT_SHIFT) & 0x3f) - 8)
+/* B1.1：_BinInt(N)，N∈{8,16,32,64}；存储 9 tryte，运算降级到 __bin_*。 */
+#define VT_BININT       0x20000000
+#define VT_BININT_W(n)  ((((unsigned)(n) / 8) & 0x3f) << VT_STRUCT_SHIFT)
+#define IS_BININT(t)    (((t) & VT_BININT) != 0)
+#define BININT_WIDTH(t) ((((unsigned)(t) >> VT_STRUCT_SHIFT) & 0x3f) * 8)
+/* B2.0：_BinChar，8-bit byte 值存 2 tryte（0..255）。 */
+#define VT_BINCHAR      0x40000000
+#define IS_BINCHAR(t)   (((t) & VT_BINCHAR) != 0)
 #define IS_BITINT(t)    (((t) & VT_BINT) != 0 && !((t) & VT_BITFIELD))
 #define BITINT_WIDTH(t) ((((t) >> VT_STRUCT_SHIFT) & 0x3f) ? (((t) >> VT_STRUCT_SHIFT) & 0x3f) : 64)
 
@@ -1380,6 +1420,7 @@ ST_FUNC int normalized_PATHCMP(const char *f1, const char *f2);
 #define OPT_V 3
 #define OPT_PRINT_DIRS 4
 #define OPT_AR 5
+#define OPT_PRINT_TARGET 6
 #define OPT_IMPDEF 6
 #define OPT_M32 32
 #define OPT_M64 64
@@ -1790,17 +1831,22 @@ ST_FUNC void gen_clear_cache(void);
 /* ------------ tri-gen.c ------------ */
 #ifdef TCC_TARGET_TRIRV
 ST_FUNC int tri_output_file(TCCState *s1, const char *filename);
-ST_FUNC unsigned __int128 tri_tf45_raw(double v);   /* TF45 编码（init_putv 常量池用） */
+ST_FUNC const TargetInfo *tcc_target_info(void);    /* P1 目标描述查询 */
+ST_FUNC void gen_tritn_narrow(int n, int uns);      /* P5：mod 3^n + n-trit 符号 */
+ST_FUNC void gen_binint_narrow(int n);              /* B1.1：mod 2^n */
+ST_FUNC void gen_binchar_narrow(void);              /* B2.0：mod 256 */
+ST_FUNC tri_u128 tri_tf45_raw(double v);   /* TF45 编码（init_putv 常量池用） */
 ST_FUNC void gen_cvt_tri_narrow(int bt, int uns);
 ST_FUNC void gen_cvt_tri_narrow20(void);   /* TriRV __tint2：mod 3^20 + 20-trit 符号扩展 */
+ST_FUNC void tri_lang_mode_reset(void);  /* 每个 TU 重置 binary-int 方言判定 */
 ST_FUNC void gen_builtin_tri_lit(int a);   /* TriRV __builtin_tri_lit(x,a)：Post 文字运算直发 */
 ST_FUNC void gen_opit(int op);                      /* __tint 二元运算分派 */
 ST_FUNC void gen_tnot(void);                        /* __tint 一元非 */   /* R 值窄化 mod-243/59049（gen_cast 用） */
 ST_FUNC void gen_opl(int op);
 ST_FUNC void gen_va_start(void);
 ST_FUNC void gen_va_arg(CType *t);
-ST_FUNC int tri_biglit_add(unsigned __int128 v);
-ST_FUNC unsigned __int128 tri_biglit_get(int idx);
+ST_FUNC int tri_biglit_add(tri_u128 v);
+ST_FUNC tri_u128 tri_biglit_get(int idx);
 ST_FUNC void arch_transfer_ret_regs(int);
 ST_FUNC void gen_cvt_sxtw(void);
 ST_FUNC void gen_cvt_csti(int t);
@@ -1919,7 +1965,12 @@ ST_FUNC void tcc_debug_fix_forw(TCCState *s1, CType *t);
 ST_FUNC void tcc_eh_frame_start(TCCState *s1);
 ST_FUNC void tcc_eh_frame_end(TCCState *s1);
 ST_FUNC void tcc_eh_frame_hdr(TCCState *s1, int final);
+#ifdef __TRIRV__
+/* guest 自举：TRV 产物不需要 DWARF EH frame，且该路径依赖未移植运行面。 */
+#define TCC_EH_FRAME 0
+#else
 #define TCC_EH_FRAME 1
+#endif
 #endif
 
 ST_FUNC void tcc_tcov_start(TCCState *s1);

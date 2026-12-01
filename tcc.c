@@ -28,6 +28,13 @@
 #endif
 #include "tcctools.c"
 
+#ifdef __TRIRV__
+/* guest 自举二进制数据区受栈基址 262144 限制：帮助文本压到最小。 */
+static const char help[] =
+    "tcc [options...] [-o outfile] [-c] infile(s)...\n";
+static const char help2[] =
+    "tcc: more options not available in the guest build\n";
+#else
 static const char help[] =
     "Tiny C Compiler "TCC_VERSION" - Copyright (C) 2001-2006 Fabrice Bellard\n"
     "Usage: tcc [options...] [-o outfile] [-c] infile(s)...\n"
@@ -105,6 +112,7 @@ static const char help2[] =
     "  -static                       link to static libraries (not recommended)\n"
     "  -dumpversion                  print version\n"
     "  -print-search-dirs            print search paths\n"
+    "  -print-target-info            print radix-neutral target descriptor\n"
     "  -rstdin file                  with -run: use 'file' as custom stdin\n"
     "  -dt                           with -run/-E: auto-define 'test_...' macros\n"
     "Ignored options:\n"
@@ -167,6 +175,7 @@ static const char help2[] =
 #endif
     "See also the manual for more details.\n"
     ;
+#endif
 
 static const char version[] =
     "tcc version "TCC_VERSION
@@ -313,8 +322,9 @@ redo:
             help2: fputs(help2, stdout);
         } else if (opt == OPT_M32 || opt == OPT_M64) {
             ret = tcc_tool_cross(argv, opt);
-        } else if (s->verbose)
+        } else if (s->verbose) {
             printf("%s", version);
+        }
 
         if (opt == OPT_AR)
             ret = tcc_tool_ar(argc, argv);
@@ -327,6 +337,27 @@ redo:
             set_environment(s);
             tcc_set_output_type(s, TCC_OUTPUT_MEMORY);
             print_search_dirs(s);
+        }
+        if (opt == OPT_PRINT_TARGET) {
+#ifdef TCC_TARGET_TRIRV
+            const TargetInfo *ti = tcc_target_info();
+            printf("radix=%d\nword_trits=%d\nunit_trits=%d\n"
+                   "units_per_word=%d\naddr_unit_trits=%d\nchar_trits=%d\n"
+                   "char_bits_view=%d\nptr_size=%d\nshort_size=%d\n"
+                   "int_size=%d\nlong_size=%d\nllong_size=%d\n"
+                   "long_double_size=%d\nlong_double_align=%d\n"
+                   "max_align=%d\nchar_is_unsigned=%d\n"
+                   "stack_grows_up=%d\nstack_base=%d\n",
+                   ti->radix, ti->word_trits, ti->unit_trits,
+                   ti->units_per_word, ti->addr_unit_trits, ti->char_trits,
+                   ti->char_bits_view, ti->ptr_size, ti->short_size,
+                   ti->int_size, ti->long_size, ti->llong_size,
+                   ti->long_double_size, ti->long_double_align,
+                   ti->max_align, ti->char_is_unsigned,
+                   ti->stack_grows_up, ti->stack_base);
+#else
+            printf("radix=2\ntarget=non-trirv\n");
+#endif
         }
         if (opt) {
             if (opt < 0) err:

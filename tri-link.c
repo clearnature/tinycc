@@ -218,20 +218,42 @@ static void tri_apply_data_relocs(TCCState *s1, Section *sec)
 
 static void tri_write_le32(FILE *f, uint32_t v)
 {
-    unsigned char b[4] = { v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff };
-    fwrite(b, 1, 4, f);
+    /* 直接 fputc：guest native char 存不下 243..255，不能先落 char[4]。 */
+    fputc(v & 0xff, f);
+    fputc((v >> 8) & 0xff, f);
+    fputc((v >> 16) & 0xff, f);
+    fputc((v >> 24) & 0xff, f);
 }
 
-ST_FUNC int tri_output_file(TCCState *s1, const char *filename)
+static void tri_write_le64(FILE *f, uint64_t v)
+{
+    tri_write_le32(f, (uint32_t)v);
+    tri_write_le32(f, (uint32_t)(v >> 32));
+}
+
+/* P4：目标无关对象镜像 + writer 接口。镜像 = 已编码指令流 + 数据段 +
+ * 入口；TRV/ELF writer 只负责序列化，不参与布局/补丁计算。 */
+typedef struct {
+    uint32_t *inst;
+    int n_inst;
+    Section *seg[4];
+    int nseg;
+    addr_t main_addr;
+} TriObjImage;
+
+typedef struct {
+    const char *name;
+    int (*write)(TCCState *s1, const char *filename, TriObjImage *img);
+} TriObjWriter;
+
+static int tri_build_image(TCCState *s1, TriObjImage *img)
 {
     Section *text = text_section;
     int text_bytes = text->data_offset;
     int n_inst = TRI_START_SLOTS + text_bytes / 4;
-    int n_seg = 0;
+    int i;
     addr_t main_addr;
     uint32_t *out;
-    FILE *f;
-    int i;
     Section *segs[4]; int nsegc = 0;
 
     if (text_bytes & 3) {
@@ -246,13 +268,14 @@ ST_FUNC int tri_output_file(TCCState *s1, const char *filename)
         if (!idx) {
             fprintf(stderr, "TriRV: no 'main' symbol\n");
             exit(1);
-        }
+        } else {
         es = (ElfW(Sym) *)s1->symtab->data + idx;
         main_addr = tri_get_section_base(s1, s1->sections[es->st_shndx]) + es->st_value;
         /* _start JAL 目标必须用 text 内相对槽（st_value）：tri_sym_addr 返回
            绝对地址（含 text 基址 20），直接 /4 会把前置 5 槽再补一次——
            JAL 跳过序言、ra 未保存、ret 到 0、程序重启（位游标探针暴露）。 */
         main_addr = es->st_value;
+        }
     }
 
     /* 段清单：只写 rodata/data（bss/common 是零初始化，VM 内存天然为零，
@@ -296,8 +319,12 @@ ST_FUNC int tri_output_file(TCCState *s1, const char *filename)
     out[11] = TRI_ENC_I(TRI_OP_OPIMM, 0, 16, 0, 15);         /* ADDI a5,a6,0 */
     out[12] = TRI_ENC_I(TRI_OP_SYSTEM, 0, 0, 0, 0);          /* ECALL */
     out[13] = TRI_ENC_I(TRI_OP_JALR, 0, 1, 0, 0);            /* JALR zero,ra,0 */
+    if (tri_text_n < text_bytes / 4) {
+        fprintf(stderr, "TriRV: text side buffer short\n");
+        exit(1);
+    }
     for (i = 0; i < text_bytes / 4; i++)
-      out[TRI_START_SLOTS + i] = read32le(text->data + i * 4);
+      out[TRI_START_SLOTS + i] = tri_text_words[i];
 
     /* 补丁回填 */
     for (i = 0; i < NTP; i++) {
@@ -325,6 +352,20 @@ ST_FUNC int tri_output_file(TCCState *s1, const char *filename)
         }
     }
 
+    img->inst = out;
+    img->n_inst = n_inst;
+    img->nseg = nsegc;
+    img->main_addr = main_addr;
+    for (i = 0; i < nsegc; i++)
+        img->seg[i] = segs[i];
+    return 0;
+}
+
+/* ---- writer 1：TRV1（VM 直载格式；与 0.1.44 输出逐字节一致） ---- */
+static int tri_write_trv(TCCState *s1, const char *filename, TriObjImage *img)
+{
+    FILE *f;
+    int i;
     f = fopen(filename, "wb");
     if (!f) {
         fprintf(stderr, "TriRV: cannot write %s\n", filename);
@@ -332,20 +373,180 @@ ST_FUNC int tri_output_file(TCCState *s1, const char *filename)
     }
     fwrite("TRV1", 1, 4, f);
     tri_write_le32(f, 1);
-    tri_write_le32(f, n_inst);
-    n_seg = nsegc;
-    tri_write_le32(f, n_seg);
-    for (i = 0; i < n_inst; i++) tri_write_le32(f, out[i]);
-    for (i = 0; i < nsegc; i++) {
-        Section *sec = segs[i];
+    tri_write_le32(f, img->n_inst);
+    tri_write_le32(f, img->nseg);
+    for (i = 0; i < img->n_inst; i++)
+        tri_write_le32(f, img->inst[i]);
+    for (i = 0; i < img->nseg; i++) {
+        Section *sec = img->seg[i];
         tri_apply_data_relocs(s1, sec);
         tri_write_le32(f, (uint32_t)sec->sh_addr);
         tri_write_le32(f, (uint32_t)sec->data_offset);
         fwrite(sec->data, 1, sec->data_offset, f);
     }
     fclose(f);
-    tcc_free(out);
     return 0;
+}
+
+/* ---- writer 2：ELF64 可重定位对象（ET_REL） ----
+ * 说明：TriRV VM 不加载 ELF；此 writer 是 P4 的「第二格式」产物，供
+ * 工具链检查/后续 ELF loader 或宿主链接实验。布局/补丁已在镜像阶段
+ * 完成，本函数只序列化：.text/.rodata/.data/.symtab/.strtab/.shstrtab。
+ * e_machine 暂用 EM_RISCV(243) 占位（TriRV 尚无注册号）。 */
+static void tri_write_le16(FILE *f, uint16_t v)
+{
+    fputc(v & 0xff, f);
+    fputc((v >> 8) & 0xff, f);
+}
+
+static long tri_pad8(FILE *f, long pos)
+{
+    while (pos & 7) {
+        fputc(0, f);
+        pos++;
+    }
+    return pos;
+}
+
+static int tri_write_elf(TCCState *s1, const char *filename, TriObjImage *img)
+{
+    Section *ro = NULL, *da = NULL;
+    FILE *f;
+    long off_text, off_ro, off_data, off_sym, off_str, off_shstr, off_shoff;
+    int text_bytes = img->n_inst * 4;
+    int ro_size = 0, data_size = 0;
+    int i;
+    const char shstr[] = "\0.text\0.rodata\0.data\0.symtab\0.strtab\0.shstrtab\0";
+    const char strtab[] = "\0main\0";
+    int shstr_size = (int)sizeof(shstr) - 1;
+    int strtab_size = (int)sizeof(strtab) - 1;
+    enum { NSEG = 7 };
+
+    for (i = 0; i < img->nseg; i++) {
+        if (!strcmp(img->seg[i]->name, ".rodata"))
+            ro = img->seg[i];
+        else if (!strcmp(img->seg[i]->name, ".data"))
+            da = img->seg[i];
+    }
+    if (ro) {
+        tri_apply_data_relocs(s1, ro);
+        ro_size = ro->data_offset;
+    }
+    if (da) {
+        tri_apply_data_relocs(s1, da);
+        data_size = da->data_offset;
+    }
+
+    off_text = 64;
+    off_ro = (off_text + text_bytes + 7) & ~7L;
+    off_data = (off_ro + ro_size + 7) & ~7L;
+    off_sym = (off_data + data_size + 7) & ~7L;
+    off_str = off_sym + 2 * 24;
+    off_shstr = off_str + strtab_size;
+    off_shoff = (off_shstr + shstr_size + 7) & ~7L;
+
+    f = fopen(filename, "wb");
+    if (!f) {
+        fprintf(stderr, "TriRV: cannot write %s\n", filename);
+        return -1;
+    }
+
+    /* Ehdr */
+    fwrite("\177ELF\2\1\1", 1, 7, f);
+    for (i = 0; i < 9; i++) fputc(0, f);
+    tri_write_le16(f, 1);            /* e_type = ET_REL */
+    tri_write_le16(f, 243);          /* e_machine = EM_RISCV 占位 */
+    tri_write_le32(f, 1);            /* e_version */
+    tri_write_le64(f, 0);            /* e_entry */
+    tri_write_le64(f, 0);            /* e_phoff */
+    tri_write_le64(f, (uint64_t)off_shoff);
+    tri_write_le32(f, 0);            /* e_flags */
+    tri_write_le16(f, 64);           /* e_ehsize */
+    tri_write_le16(f, 0);            /* e_phentsize */
+    tri_write_le16(f, 0);            /* e_phnum */
+    tri_write_le16(f, 64);           /* e_shentsize */
+    tri_write_le16(f, (uint16_t)NSEG);
+    tri_write_le16(f, 6);            /* e_shstrndx */
+
+    /* .text */
+    for (i = 0; i < img->n_inst; i++)
+        tri_write_le32(f, img->inst[i]);
+    tri_pad8(f, ftell(f));
+    /* .rodata */
+    if (ro_size) fwrite(ro->data, 1, ro_size, f);
+    tri_pad8(f, ftell(f));
+    /* .data */
+    if (data_size) fwrite(da->data, 1, data_size, f);
+    tri_pad8(f, ftell(f));
+    /* .symtab: null + main */
+    {
+        unsigned char z[24] = {0};
+        fwrite(z, 1, 24, f);
+        tri_write_le32(f, 1);                     /* st_name = "main" */
+        fputc(0x12, f);                           /* GLOBAL|FUNC */
+        fputc(0, f);
+        tri_write_le16(f, 1);                     /* st_shndx = .text */
+        tri_write_le64(f, (uint64_t)img->main_addr);
+        tri_write_le64(f, 0);
+    }
+    /* .strtab / .shstrtab */
+    fwrite(strtab, 1, strtab_size, f);
+    fwrite(shstr, 1, shstr_size, f);
+    tri_pad8(f, ftell(f));
+
+    /* 7 个 section header */
+    {
+        struct { int name, type; uint64_t flags, addr, off, size;
+                 uint32_t link, info, align, ent; } sh[NSEG];
+        memset(sh, 0, sizeof sh);
+        sh[1].name = 1;  sh[1].type = 1; sh[1].flags = 0x6;
+        sh[1].addr = TRI_TEXT_BASE; sh[1].off = off_text;
+        sh[1].size = text_bytes; sh[1].align = 1;
+        sh[2].name = 7;  sh[2].type = 1; sh[2].flags = 0x2;
+        sh[2].addr = ro ? ro->sh_addr : 0; sh[2].off = off_ro;
+        sh[2].size = ro_size; sh[2].align = 1;
+        sh[3].name = 15; sh[3].type = 1; sh[3].flags = 0x3;
+        sh[3].addr = da ? da->sh_addr : 0; sh[3].off = off_data;
+        sh[3].size = data_size; sh[3].align = 1;
+        sh[4].name = 21; sh[4].type = 2; sh[4].off = off_sym;
+        sh[4].size = 48; sh[4].link = 5; sh[4].info = 1;
+        sh[4].align = 8; sh[4].ent = 24;
+        sh[5].name = 29; sh[5].type = 3; sh[5].off = off_str;
+        sh[5].size = strtab_size; sh[5].align = 1;
+        sh[6].name = 37; sh[6].type = 3; sh[6].off = off_shstr;
+        sh[6].size = shstr_size; sh[6].align = 1;
+        for (i = 0; i < NSEG; i++) {
+            tri_write_le32(f, (uint32_t)sh[i].name);
+            tri_write_le32(f, (uint32_t)sh[i].type);
+            tri_write_le64(f, sh[i].flags);
+            tri_write_le64(f, sh[i].addr);
+            tri_write_le64(f, sh[i].off);
+            tri_write_le64(f, sh[i].size);
+            tri_write_le32(f, sh[i].link);
+            tri_write_le32(f, sh[i].info);
+            tri_write_le64(f, sh[i].align);
+            tri_write_le64(f, sh[i].ent);
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+/* ---- writer 分派：.o/.elf → ELF，其余 → TRV1（默认不变） ---- */
+ST_FUNC int tri_output_file(TCCState *s1, const char *filename)
+{
+    TriObjImage img;
+    const char *dot = strrchr(filename, '.');
+    int rc;
+    memset(&img, 0, sizeof img);
+    if (tri_build_image(s1, &img) != 0)
+        return -1;
+    if (dot && (!strcmp(dot, ".o") || !strcmp(dot, ".elf")))
+        rc = tri_write_elf(s1, filename, &img);
+    else
+        rc = tri_write_trv(s1, filename, &img);
+    tcc_free(img.inst);
+    return rc;
 }
 
 /* ---- ELF 时代接口桩（spike 不产生重定位；链接期不需要 GOT/PLT） ---- */

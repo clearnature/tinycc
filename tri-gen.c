@@ -37,10 +37,31 @@
 #define REG_IRET (TREG_R(0))
 #define REG_IRE2 (TREG_R(1))
 #define REG_FRET (TREG_F(0))
-#define PTR_SIZE 9              /* TriRV 指针 = 9 tryte（45 trit） */
-#define LDOUBLE_SIZE 9
-#define LDOUBLE_ALIGN 9
-#define MAX_ALIGN 9
+/* ---- 目标常量：单一来源（P1 进制中立） ----
+ * #if 只能吃宏，所以编译期用这些宏；运行期 tri_target 镜像同一组值。
+ * word_trits = radix^unit 的位宽；unit = 地址单位（tryte）。 */
+#define TRI_RADIX 3
+#define TRI_UNIT_TRITS 5
+#define TRI_UNITS_PER_WORD 9
+#define TRI_WORD_TRITS 45
+#define TRI_ADDR_UNIT_TRITS 5
+#define TRI_CHAR_TRITS 5
+#define TRI_CHAR_BITS_VIEW 8
+#define TRI_P20 3486784401LL             /* 3^20 */
+#define TRI_UNIT_VALUES 243              /* 3^5 */
+#define TRI_WORD_MOD tri_u128_make(0xa0u, 0x275329fd09495753ULL) /* 3^45 */
+#define TRI_HALF_X tri_u128_make(0x50u, 0x13a994fe84a4aba9ULL)   /* (3^45-1)/2 */
+
+/* 一致性检查：字宽/单位/字数必须自洽 */
+typedef char tri_target_layout_check[
+    (TRI_WORD_TRITS == TRI_UNIT_TRITS * TRI_UNITS_PER_WORD
+     && TRI_UNIT_VALUES == 243 && TRI_RADIX == 3 && TRI_P20 == 3486784401LL)
+    ? 1 : -1];
+
+#define PTR_SIZE TRI_UNITS_PER_WORD     /* TriRV 指针 = 9 tryte（45 trit） */
+#define LDOUBLE_SIZE TRI_UNITS_PER_WORD
+#define LDOUBLE_ALIGN TRI_UNITS_PER_WORD
+#define MAX_ALIGN TRI_UNITS_PER_WORD
 #define CHAR_IS_UNSIGNED        /* TriRV char = 0..242 无符号（与 RISC-V psABI 一致） */
 #define PROMOTE_RET
 #define TREG_RA 17
@@ -53,7 +74,38 @@
 #include <assert.h>
 #include "tri-isa.h"
 
-#define XLEN 9                  /* TriRV 字宽 = 9 tryte */
+#define XLEN TRI_UNITS_PER_WORD /* TriRV 字宽 = 9 tryte */
+
+/* P1：运行期目标描述符。编译期宏与这里必须一致（见 pass1 的
+ * tri_target_layout_check）；通用层/后端新增查询走 tcc_target_info()。 */
+ST_DATA const TargetInfo tri_target = {
+    .radix = TRI_RADIX,
+    .word_trits = TRI_WORD_TRITS,
+    .unit_trits = TRI_UNIT_TRITS,
+    .units_per_word = TRI_UNITS_PER_WORD,
+    .addr_unit_trits = TRI_ADDR_UNIT_TRITS,
+    .char_trits = TRI_CHAR_TRITS,
+    .char_bits_view = TRI_CHAR_BITS_VIEW,
+    .ptr_size = PTR_SIZE,
+    .short_size = PTR_SIZE,
+    .int_size = PTR_SIZE,
+    .long_size = PTR_SIZE,
+    .llong_size = PTR_SIZE,
+    .long_double_size = LDOUBLE_SIZE,
+    .long_double_align = LDOUBLE_ALIGN,
+    .max_align = MAX_ALIGN,
+    .char_is_unsigned = 1,
+    .stack_grows_up = 1,
+    .stack_base = 262144,
+};
+
+ST_FUNC const TargetInfo *tcc_target_info(void)
+{
+    return &tri_target;
+}
+
+#define TRI_STR2(x) #x
+#define TRI_STR(x) TRI_STR2(x)
 
 ST_DATA const int reg_classes[NB_REGS] = {
   RC_INT | RC_R(0), RC_INT | RC_R(1), RC_INT | RC_R(2), RC_INT | RC_R(3),
@@ -65,7 +117,13 @@ ST_DATA const int reg_classes[NB_REGS] = {
 ST_DATA int func_bound_add_epilog;
 ST_DATA const char * const target_machine_defs =
     "__trirv\0"
-    "__trirv_xlen 45\0"
+    "__trirv_xlen " TRI_STR(TRI_WORD_TRITS) "\0"
+    "__trirv_radix " TRI_STR(TRI_RADIX) "\0"
+    "__trirv_word_trits " TRI_STR(TRI_WORD_TRITS) "\0"
+    "__trirv_unit_trits " TRI_STR(TRI_UNIT_TRITS) "\0"
+    "__trirv_units_per_word " TRI_STR(TRI_UNITS_PER_WORD) "\0"
+    "__trirv_addr_unit_trits " TRI_STR(TRI_ADDR_UNIT_TRITS) "\0"
+    "__trirv_char_trits " TRI_STR(TRI_CHAR_TRITS) "\0"
     ;
 
 /* ---- 寄存器映射 ---- */
@@ -90,11 +148,38 @@ static int freg(int r)
 static int is_freg(int r) { return r >= 8 && r < 16; }
 
 /* ---- 指令直发（20-trit 编码进 u32） ---- */
+/* 侧带原始 u32 指令流：guest 的 Section.data 是 1-tryte 字节，write32le
+ * 会丢 243..255 的 octet。tri-link 用本数组写 TRV；host 侧语义一致。 */
+ST_DATA unsigned int *tri_text_words;
+ST_DATA int tri_text_n, tri_text_cap;
+ST_DATA Section *tri_text_sec;
+
 ST_FUNC void o(unsigned int c)
 {
     int ind1 = ind + 4;
     if (nocode_wanted)
         return;
+    if (cur_text_section != tri_text_sec) {
+        tri_text_sec = cur_text_section;
+        tri_text_n = 0;
+    }
+    {
+        int wi = ind / 4;
+        if (wi >= tri_text_cap) {
+            int ncap = tri_text_cap ? tri_text_cap : 4096;
+            int oldcap = tri_text_cap;
+            while (wi >= ncap)
+                ncap *= 2;
+            tri_text_words = tcc_realloc(tri_text_words,
+                                         ncap * sizeof(unsigned int));
+            memset(tri_text_words + oldcap, 0,
+                   (ncap - oldcap) * sizeof(unsigned int));
+            tri_text_cap = ncap;
+        }
+        tri_text_words[wi] = c;
+        if (wi + 1 > tri_text_n)
+            tri_text_n = wi + 1;
+    }
     if (ind1 > cur_text_section->data_allocated)
         section_realloc(cur_text_section, ind1);
     write32le(cur_text_section->data + ind, c);
@@ -133,6 +218,11 @@ ST_FUNC void tri_add_patch(int kind, int text_off, Sym *sym, int addend, unsigne
     /* 与上游 greloca 的 nocode_wanted 守卫对齐：死代码 o() 未发射，
      * text_off（ind-4/ind-8）会指向上一槽，登记即污染 return 跳转。 */
     if (nocode_wanted) return;
+    /* 引用 static inline 时先建 ELF 条目：gen_inline_functions 以
+       sym->c!=0 判定“被引用”，否则函数体永不生成（cstr_ccat 等 ST_INLN
+       自举链接缺失的根因）。 */
+    if (!sym->c && (sym->type.t & VT_INLINE))
+        put_extern_sym(sym, NULL, 0, 0);
     if (!(NTP & 15)) TRI_PATCHES = tcc_realloc(TRI_PATCHES, (NTP + 16) * sizeof *TRI_PATCHES);
     TRI_PATCHES[NTP].text_off = text_off;
     TRI_PATCHES[NTP].kind = kind;
@@ -175,14 +265,19 @@ ST_FUNC void gsym_addr(int t_, int a_)
     uint32_t t = t_;
     while (t) {
         unsigned char *ptr = cur_text_section->data + t;
-        uint32_t next = read32le(ptr);
+        uint32_t next = tri_text_words[t / 4];
         /* 坑实录：曾用 uint32_t 的 (a - t) 做槽差——无符号减法对后向跳转
            回绕（(64-96) → 4294967264 → /4 = 1073741816 槽），JAL 编成垃圾。
            前向（if/else、while 退出）侥幸全对，第一个后向用例（for 的
            continue 绑定 a<site）由双工具链差分套件暴露。 */
         int slot_off = (int)((a_ - (int)t) / 4);
         assert(((a_ - (int)t) & 3) == 0);
-        write32le(ptr, TRI_ENC_U(TRI_OP_JAL, slot_off, 0));
+        {
+            unsigned val = TRI_ENC_U(TRI_OP_JAL, slot_off, 0);
+            write32le(ptr, val);
+            if ((int)(t / 4) < tri_text_cap)
+                tri_text_words[t / 4] = val;
+        }
         t = next;
     }
 }
@@ -232,9 +327,13 @@ ST_FUNC int gjmp_append(int n, int t)
     void *p;
     if (n) {
         uint32_t n1 = n, n2;
-        while ((n2 = read32le(p = cur_text_section->data + n1)))
+        while ((n2 = tri_text_words[n1 / 4]))
             n1 = n2;
+        p = cur_text_section->data + n1;
         write32le(p, t);
+        { int off = (int)((unsigned char *)p - cur_text_section->data);
+          if (off / 4 < tri_text_cap)
+              tri_text_words[off / 4] = t; }
         t = n;
     }
     return t;
@@ -247,15 +346,15 @@ ST_FUNC void gen_fill_nops(int bytes)
     while (bytes > 0) { TRI_NOP(); bytes -= 4; }
 }
 
-static void tri_load_imm_hw(unsigned hw, unsigned __int128 v);   /* 定义在下方 */
+static void tri_load_imm_hw(unsigned hw, tri_u128 v);   /* 定义在下方 */
 
 /* 大帧偏移物化：T0 = s0 + off（off 超 ADDI 7-trit 窗口时用）。
  * trirv_cc 后端同款分段装载；tri-tcc spike 原先直接报错。 */
 static int tri_local_base_large(int off)
 {
-    unsigned __int128 x = (unsigned __int128)(int64_t)off;
+    tri_u128 x = tri_u128_from_i64((int64_t)off);
     if ((int64_t)off < 0)
-        x += (__int128)3486784401LL * (__int128)3486784401LL * 243;  /* 3^45 */
+        x = tri_u128_add(x, TRI_WORD_MOD);       /* 3^45：负数取模字域 */
     tri_load_imm_hw(TRI_T1, x);
     o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_S0,
                 TRI_ADD_FUNCT, TRI_T0));              /* ADD t0, s0, t1 */
@@ -342,7 +441,7 @@ static void tri_load_seg_abs(unsigned rr, long long n)
 }
 
 /* 3^45（__int128 常量表达式 = 3^20·3^20·3^5）；45-trit 字域 [0,3^45) */
-#define TRI_P45 ((__int128)3486784401LL * (__int128)3486784401LL * 243)
+#define TRI_P45 TRI_WORD_MOD
 
 /* 2^k mod 3^45 辅助已随方案 A 退役（2026-11-22 三值本征方言：常量移位走
  * SLLI/SRLI/SRAI 单指令，k≥45 恒 0（截断商），无需任何 2^k/3^k 常量装载）。 */
@@ -352,16 +451,20 @@ static void tri_load_seg_abs(unsigned rr, long long n)
  * SUB zero,reg 取负。修 D6：旧 LUI+ADDI 两槽路径负 hi 回绕成 LUI 正数
  * （差 k×3^20）、lo 借位只处理上界、|v|>1743392200 误报窗口溢出——全部删除，
  * 非 ADDI 常量一律走这里。 */
-static void tri_load_imm_hw(unsigned hw, unsigned __int128 v)
+static void tri_load_imm_hw(unsigned hw, tri_u128 v)
 {
     long long segs[4];
     int ns = 0, si;
     long long n;
-    while (v) {
-        unsigned __int128 seg = v % 3486784401ULL;
-        v /= 3486784401ULL;
-        if (seg > 1743392200ULL) { seg -= 3486784401ULL; v += 1; }
-        segs[ns++] = (long long)seg;
+    while (!tri_u128_is_zero(v)) {
+        int64_t seg = (int64_t)tri_u128_to_u64(
+            tri_u128_umod(v, tri_u128_from_u64(TRI_P20)));
+        v = tri_u128_udiv(v, tri_u128_from_u64(TRI_P20));
+        if (seg > (int64_t)(TRI_P20 / 2)) {
+            seg -= TRI_P20;
+            v = tri_u128_add(v, tri_u128_from_u64(1));
+        }
+        segs[ns++] = seg;
     }
     if (ns == 0) { TRI_NOP(); return; }
     n = segs[ns - 1];
@@ -392,6 +495,57 @@ static void tri_load_imm_hw(unsigned hw, unsigned __int128 v)
     }
 }
 
+/* P5：把寄存器值窄化到 n trit 值域。无符号：rem = v mod 3^n；
+ * 有符号：rem >(3^n-1)/2 时减 3^n（无分支：比较结果 0/1 × 3^n）。
+ * 值在 vtop 中；调用前已 gv 到整数寄存器。 */
+ST_FUNC void gen_tritn_narrow(int n, int uns)
+{
+    tri_u128 mod = tri_u128_from_u64(1), half;
+    int i, rd;
+    for (i = 0; i < n; i++)
+        mod = tri_u128_mul(mod, tri_u128_from_u64(3));
+    half = tri_u128_udiv(tri_u128_sub(mod, tri_u128_from_u64(1)),
+                         tri_u128_from_u64(2));
+    gv(RC_INT);
+    rd = ireg(vtop->r);
+    tri_load_imm_hw(TRI_T1, mod);
+    o(TRI_ENC_R(TRI_REMU_OP, TRI_REMU_FUNCT2, TRI_T1, rd,
+                TRI_REMU_FUNCT, rd));          /* rd = rd mod 3^n */
+    if (!uns) {
+        tri_load_imm_hw(TRI_T1, half);
+        o(TRI_ENC_R(TRI_SLTU_OP, TRI_SLTU_FUNCT2, rd, TRI_T1,
+                    TRI_SLTU_FUNCT, TRI_T2));   /* t2 = (half < rd) */
+        tri_load_imm_hw(TRI_T1, mod);
+        o(TRI_ENC_R(TRI_MUL_OP, TRI_MUL_FUNCT2, TRI_T1, TRI_T2,
+                    TRI_MUL_FUNCT, TRI_T2));    /* t2 *= 3^n */
+        o(TRI_ENC_R(TRI_SUB_OP, TRI_SUB_FUNCT2, TRI_T2, rd,
+                    TRI_SUB_FUNCT, rd));        /* rd -= t2 */
+    }
+}
+
+/* B1.1：把寄存器值窄化到 n-bit 二进制 raw（v mod 2^n）。 */
+ST_FUNC void gen_binint_narrow(int n)
+{
+    tri_u128 mod = tri_u128_from_u64(1);
+    int i, rd;
+    for (i = 0; i < n; i++)
+        mod = tri_u128_mul(mod, tri_u128_from_u64(2));
+    gv(RC_INT);
+    rd = ireg(vtop->r);
+    tri_load_imm_hw(TRI_T1, mod);
+    o(TRI_ENC_R(TRI_REMU_OP, TRI_REMU_FUNCT2, TRI_T1, rd,
+                TRI_REMU_FUNCT, rd));
+}
+
+/* B2.0：_BinChar 窄化到 0..255。 */
+ST_FUNC void gen_binchar_narrow(void)
+{
+    gv(RC_INT);
+    tri_load_imm_hw(TRI_T1, tri_u128_from_u64(256));
+    o(TRI_ENC_R(TRI_REMU_OP, TRI_REMU_FUNCT2, TRI_T1,
+                ireg(vtop->r), TRI_REMU_FUNCT, ireg(vtop->r)));
+}
+
 /* 大小 -> mem funct（TriRV: 1/2/9 tryte；LBU/LHU funct3/4 零扩展，LB/LH 0/1 符号） */
 static int tri_mem_funct(int size, int *ok)
 {
@@ -400,7 +554,7 @@ static int tri_mem_funct(int size, int *ok)
     case 1: return 0;
     case 2: return 1;
     case 4: return 3;   /* __tint2 档（C2 方案 A）：store 侧 funct（SW4）；load 侧在 load() 覆写为 5（LW4） */
-    case 9: return 2;
+    case TRI_UNITS_PER_WORD: return 2;
     default: *ok = 0; return 0;
     }
 }
@@ -414,62 +568,112 @@ static int tri_mem_funct(int size, int *ok)
  * 可能翻转——powl 误差 2^-113 下无法区分；实际常量命中概率 ~0。
  * e 边界判定可靠性：相邻 3 倍间隔 ≫ powl 相对误差；a 为 double（53-bit），
  * e>33 时 3^e 非双精度可表 → a 距边界至少 2^-53 相对 → 判定绝对可靠。 ---- */
-#define TRI_TF_P_MANT   ((__int128)3486784401LL * 4782969LL)      /* 3^34 */
-#define TRI_TF_P_SIGN   (TRI_TF_P_MANT * 59049)                    /* 3^44 */
+#define TRI_TF_P_MANT   tri_u128_make(0u, 0x3b3fcef3103289ULL) /* 3^34 */
+#define TRI_TF_P_SIGN   tri_u128_make(0x35u, 0x62710dff03187271ULL) /* 3^44 */
 #define TRI_TF_MAX_EXP  59048L
 #define TRI_TF_BIAS     29524L
 
-ST_FUNC unsigned __int128 tri_tf45_raw(double v)
+/* 整数值 double 的精确 TF45 编码（3.0 等常量不再经 log/pow 的 1ulp 误差）。 */
+static tri_u128 tri_tf45_int(int64_t val)
 {
-    if (isnan(v)) return (__int128)TRI_TF_MAX_EXP * TRI_TF_P_MANT + 1;
+    int sign = val < 0;
+    uint64_t x = sign ? (uint64_t)(-val) : (uint64_t)val;
+    tri_u128 p = tri_u128_from_u64(1), raw, M;
+    uint64_t mul, div, r, m;
+    long e = 0, E;
+    int i, k = 33;
+    if (!x)
+        return sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0);
+    while (tri_u128_cmpu(tri_u128_from_u64(x),
+                         tri_u128_mul(p, tri_u128_from_u64(3))) >= 0) {
+        p = tri_u128_mul(p, tri_u128_from_u64(3));
+        e++;
+    }
+    if (e <= k) {
+        mul = 1;
+        for (i = (int)e; i < k; i++) mul *= 3;
+        m = x * mul;
+    } else {
+        div = 1;
+        for (i = k; i < (int)e; i++) div *= 3;
+        m = x / div;
+        r = x % div;
+        if (2 * r >= div) m++;
+    }
+    E = e + TRI_TF_BIAS;
+    if (m >= tri_u128_to_u64(TRI_TF_P_MANT)) { m /= 3; E++; }
+    if (E >= TRI_TF_MAX_EXP)
+        return tri_u128_add(sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0),
+                            TRI_WORD_MOD);
+    if (E <= 0)
+        return sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0);
+    M = tri_u128_add(
+            tri_u128_make(0, m),
+            tri_u128_mul(tri_u128_from_u64((uint64_t)E), TRI_TF_P_MANT));
+    return tri_u128_add(sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0), M);
+}
+
+ST_FUNC tri_u128 tri_tf45_raw(double v)
+{
+    tri_u128 base = tri_u128_mul(tri_u128_from_u64((uint64_t)TRI_TF_MAX_EXP),
+                                 TRI_TF_P_MANT);
+    long double lim;
+    if (isnan(v))
+        return tri_u128_add(base, tri_u128_from_u64(1));
     if (isinf(v))
-      return (v < 0 ? TRI_TF_P_SIGN : 0) + (__int128)TRI_TF_MAX_EXP * TRI_TF_P_MANT;
+      return tri_u128_add(v < 0 ? TRI_TF_P_SIGN : tri_u128_make(0, 0), base);
     if (v == 0.0)
-      return signbit(v) ? TRI_TF_P_SIGN : 0;
+      return signbit(v) ? TRI_TF_P_SIGN : tri_u128_make(0, 0);
+    /* 2^63 边界用整数常量转 float（精确），避免依赖浮点字面量解析：
+       guest strtold 对大十进制字面量有 1–16 ulp 误差，曾使该常量逐代
+       漂移（stage2 rodata 变 inf/0）并引发 miscompile。 */
+    lim = (long double)(-9223372036854775807LL - 1);
+    if ((long double)v >= lim && (long double)v < -lim
+        && (double)(int64_t)v == v)
+      return tri_tf45_int((int64_t)v);
     {
         int s = v < 0;
-        long double la = fabsl((long double)v);
-        long e = (long)floorl(logl(la) / logl(3.0L));
-        long E;
-        __int128 M;
-        /* 边界修正（±保险：logl 估计误差应 ≤2，超限即错不悬挂） */
-        {
-            int guard = 0;
-            while (la < powl(3.0L, (long double)e)) {
-                if (++guard > 8) tcc_error("TriRV: float encode e-underflow (%.17g)", v);
-                e--;
-            }
-            guard = 0;
-            while (la >= powl(3.0L, (long double)(e + 1))) {
-                if (++guard > 8) tcc_error("TriRV: float encode e-overflow (%.17g)", v);
-                e++;
-            }
-        }
-        /* mant = a / 3^e ∈ [1,3)（113-bit 精度）；M = round-half-up(mant×3^33)
-         * ∈ [3^33, 3^34)，54 bit——long double 下精确（非平局） */
-        {
-            long double mant = la / powl(3.0L, (long double)e);
-            long double mx = mant * powl(3.0L, 33.0L);
-            M = (__int128)floorl(mx + 0.5L);
-        }
+        long double la = s ? -(long double)v : (long double)v;
+        long e = 0, E;
+        long double mx;
+        uint64_t M;
+        /* 三进制归一化：guest TF45 下 ÷3/×3 是精确的指数移位；
+           不调用 logl/powl/floorl，也不嵌入 ln3/2^63 等浮点常量，
+           因此同一解析值在各代编译器得到同一 raw（自举常量稳定）。 */
+        while (la >= 3.0L) { la /= 3.0L; e++; }
+        while (la < 1.0L)  { la *= 3.0L; e--; }
+        /* 一次乘 3^33（5559060566555523 < 2^53，整数常量→float 精确）。
+           坑实录：写成 33 次 `mx *= 3.0L` 时宿主 binary64 每步舍入累积，
+           全局 double g=2.5 被编码成 2.5-ε，`(int)(g*2)` 得 4（门禁实证）。 */
+        mx = la * (long double)5559060566555523ULL;
+        M = (uint64_t)(mx + 0.5L);          /* mx>0：截断即 floor */
         E = e + TRI_TF_BIAS;
-        if (M >= TRI_TF_P_MANT) { M /= 3; E += 1; }
+        if (M >= tri_u128_to_u64(TRI_TF_P_MANT)) { M /= 3; E += 1; }
         if (E >= TRI_TF_MAX_EXP)
-          return (s ? TRI_TF_P_SIGN : 0) + (__int128)TRI_TF_MAX_EXP * TRI_TF_P_MANT;
-        if (E <= 0) return s ? TRI_TF_P_SIGN : 0;
-        return (s ? TRI_TF_P_SIGN : 0) + E * TRI_TF_P_MANT + M;
+          return tri_u128_add(s ? TRI_TF_P_SIGN : tri_u128_make(0, 0), base);
+        if (E <= 0) return s ? TRI_TF_P_SIGN : tri_u128_make(0, 0);
+        return tri_u128_add(
+            tri_u128_add(s ? TRI_TF_P_SIGN : tri_u128_make(0, 0),
+                         tri_u128_mul(tri_u128_from_u64((uint64_t)E),
+                                      TRI_TF_P_MANT)),
+            tri_u128_from_u64(M));
     }
 }
 
 /* 浮点常量 → rodata 9 tryte（base-243），返回 elf 符号索引（LUI 补丁用） */
 static int tri_tf45_rodata(double v)
 {
-    unsigned __int128 raw = tri_tf45_raw(v);
+    tri_u128 raw = tri_tf45_raw(v);
     int roff = rodata_section->data_offset;
-    unsigned char *p = section_ptr_add(rodata_section, 9);
+    unsigned char *p = section_ptr_add(rodata_section, TRI_UNITS_PER_WORD);
     int k;
-    for (k = 0; k < 9; k++) { p[k] = (unsigned char)(raw % 243); raw /= 243; }
-    return put_elf_sym(symtab_section, roff, 9, 0, 0, rodata_section->sh_num, NULL);
+    for (k = 0; k < TRI_UNITS_PER_WORD; k++) {
+        p[k] = (unsigned char)tri_u128_to_u64(
+            tri_u128_umod(raw, tri_u128_from_u64(TRI_UNIT_VALUES)));
+        raw = tri_u128_udiv(raw, tri_u128_from_u64(TRI_UNIT_VALUES));
+    }
+    return put_elf_sym(symtab_section, roff, TRI_UNITS_PER_WORD, 0, 0,
+                       rodata_section->sh_num, NULL);
 }
 
 ST_FUNC void load(int r, SValue *sv)
@@ -504,6 +708,13 @@ ST_FUNC void load(int r, SValue *sv)
             o(TRI_ENC_I(TRI_FLW_OP, 0, TRI_T0, 1, rr));  /* FLW fd,0(t0) */
             return;
         }
+        if (v < VT_CONST) {
+            /* freg→freg：TriRV 无 FMOV，经 0(sp) 暂存一槽。 */
+            int sr = freg(v);
+            o(TRI_ENC_S(TRI_FSW_OP, 0, sr, TRI_SP, 3));
+            o(TRI_ENC_I(TRI_FLW_OP, 0, TRI_SP, 1, rr));
+            return;
+        }
         tcc_error("TriRV: float load class %d", v);
         return;
     }
@@ -533,7 +744,11 @@ ST_FUNC void load(int r, SValue *sv)
             tri_lui_load(rr, sv->sym, (int)(int64_t)sv->c.i);
             return;
         }
-        if (tri_const_fits((int64_t)sv->c.i)) {
+        if (!((sv->type.t & VT_BININT)
+              && (uint64_t)sv->c.i > (uint64_t)INT64_MAX)
+            && !((sv->type.t & VT_UNSIGNED)
+              && (uint64_t)sv->c.i > (uint64_t)INT64_MAX)
+            && tri_const_fits((int64_t)sv->c.i)) {
             TRI_ADDI(rr, 0, (int)(int64_t)sv->c.i);
         } else {
             /* 其余一律走 3×20-trit 平衡分段（tri_load_imm_hw）。
@@ -545,9 +760,20 @@ ST_FUNC void load(int r, SValue *sv)
                （差 k×3^20）、lo 借位只处理上界（lo<-1093 不归一）、
                |v|>1743392200 误报窗口溢出（int x=-1300 断言 / x=2000000007
                编译错探针暴露）——统一删除，负数 = 3^45+v 转正分段。 */
-            unsigned __int128 x = (unsigned __int128)(int64_t)sv->c.i;
-            if ((int64_t)sv->c.i < 0)
-              x += TRI_P45;              /* 负数 → 3^45+v（raw 即位模式） */
+            tri_u128 x;
+            if (sv->type.t & VT_BININT) {
+                /* _BinInt 常量本身就是二进制 raw（含 2^63..2^64-1），
+                   不能按有符号负数加 3^45。 */
+                x = tri_u128_from_u64((uint64_t)sv->c.i);
+            } else if (sv->type.t & VT_UNSIGNED) {
+                /* 无符号 64-bit 常量高半区（2^63..2^64-1）必须按正
+                   raw 物化；旧路径 (int64_t)c.i 为负会误加 3^45。 */
+                x = tri_u128_from_u64((uint64_t)sv->c.i);
+            } else {
+                x = tri_u128_from_i64((int64_t)sv->c.i);
+                if ((int64_t)sv->c.i < 0)
+                    x = tri_u128_add(x, TRI_P45);  /* 负数 → 3^45+v */
+            }
             tri_load_imm_hw(rr, x);
         }
         return;
@@ -634,7 +860,7 @@ ST_FUNC void store(int r, SValue *sv)
     }
     if (bt == VT_STRUCT)
       tcc_error("TriRV spike: store(struct)");
-    if (size > 9) tcc_error("TriRV spike: large store %d", size);
+    if (size > XLEN) tcc_error("TriRV spike: large store %d", size);
     assert(sv->r & VT_LVAL);
     funct = tri_mem_funct(size, &ok);
     if (!ok) tcc_error("TriRV spike: bad store size %d", size);
@@ -651,9 +877,9 @@ static void tri_addr_s0(int off, int dst)
     if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
         TRI_ADDI(dst, TRI_S0, off);
     } else {
-        unsigned __int128 x = (unsigned __int128)(int64_t)off;
+        tri_u128 x = tri_u128_from_i64((int64_t)off);
         if ((int64_t)off < 0)
-            x += (__int128)3486784401LL * (__int128)3486784401LL * 243; /* 3^45 */
+            x = tri_u128_add(x, TRI_WORD_MOD);       /* 3^45：负数取模字域 */
         tri_load_imm_hw(TRI_T1, x);
         o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_S0,
                     TRI_ADD_FUNCT, dst));
@@ -684,13 +910,13 @@ static void tri_fstore_s0(int off, int freg)
 
 static void tri_copy_s0(int dst_off, int src_reg, int bytes)
 {
-    int words = (bytes + 8) / 9;
+    int words = (bytes + XLEN - 1) / XLEN;
     tri_addr_s0(dst_off, TRI_T2);
     for (int i = 0; i < words; i++) {
         o(TRI_ENC_I(TRI_OP_LOAD, 0, src_reg, 2, TRI_T1));
         o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_T1, TRI_T2, 2));
-        TRI_ADDI(src_reg, src_reg, 9);
-        TRI_ADDI(TRI_T2, TRI_T2, 9);
+        TRI_ADDI(src_reg, src_reg, XLEN);
+        TRI_ADDI(TRI_T2, TRI_T2, XLEN);
     }
 }
 
@@ -702,7 +928,7 @@ static void tri_sp_adjust(long long n)
     if (n >= -TRI_IMM7_MAX && n <= TRI_IMM7_MAX) {
         TRI_ADDI(TRI_SP, TRI_SP, (int)n);
     } else {
-        unsigned __int128 x = (unsigned __int128)(int64_t)(n < 0 ? -n : n);
+        tri_u128 x = tri_u128_from_i64((int64_t)(n < 0 ? -n : n));
         tri_load_imm_hw(TRI_T1, x);
         if (n < 0)
             o(TRI_ENC_R(TRI_SUB_OP, TRI_SUB_FUNCT2, TRI_T1, TRI_SP,
@@ -719,9 +945,9 @@ static void tri_sp_addr(int rd, long long off)
     if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
         TRI_ADDI(rd, TRI_SP, (int)off);
     } else {
-        unsigned __int128 x = (unsigned __int128)(int64_t)off;
+        tri_u128 x = tri_u128_from_i64((int64_t)off);
         if (off < 0)
-            x += (unsigned __int128)3486784401ULL * 3486784401ULL * 243;
+            x = tri_u128_add(x, TRI_WORD_MOD);
         tri_load_imm_hw(TRI_T0, x);
         o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, rd, TRI_SP,
                     TRI_ADD_FUNCT, TRI_T0));
@@ -753,7 +979,7 @@ static void tri_load_t6(int rd, int off)
     if (off >= 0 && off <= TRI_IMM7_MAX) {
         o(TRI_ENC_I(TRI_OP_LOAD, off, TRI_T6, 2, rd));
     } else {
-        tri_load_imm_hw(TRI_T1, (unsigned __int128)off);
+        tri_load_imm_hw(TRI_T1, tri_u128_from_i64((int64_t)off));
         o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_T6,
                     TRI_ADD_FUNCT, TRI_T0));
         o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_T0, 2, rd));
@@ -790,7 +1016,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     int align, areg = 0, param_addr, pidx = 0;
 
     sym = func_type->ref;
-    loc = -18;
+    loc = -(2 * XLEN);
     func_sub_sp_offset = ind;
     ind += 20 * 4;                               /* 预留 20 槽（epilog 回填；大帧物化需要） */
 
@@ -798,7 +1024,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
        走隐藏 a0；显式参数寄存器窗口整体后移一位（a1..a7）。 */
     if ((func_vt.t & VT_BTYPE) == VT_STRUCT ||
         type_size(&func_vt, &align) > XLEN) {
-        loc -= 9;
+        loc -= XLEN;
         func_vc = loc;
         tri_store_s0(loc, TRI_A0, 2);             /* SW a0,loc(s0) 隐藏返回指针 */
         areg++;
@@ -815,22 +1041,22 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         if (is_struct) {
             /* 按值传参：aN / 参数块槽里是源地址，逐 9-tryte 字拷入本地
                副本。此后就是普通 struct 局部变量，修改与调用方隔离。 */
-            int csize = ((size + 8) / 9) * 9;
+            int csize = ((size + XLEN - 1) / XLEN) * XLEN;
             int src;
             loc -= csize;
             param_addr = loc;
             if (areg < 8) {
                 src = 10 + areg;
             } else {
-                tri_load_t6(TRI_T0, pidx * 9);
+                tri_load_t6(TRI_T0, pidx * XLEN);
                 src = TRI_T0;
             }
             tri_copy_s0(param_addr, src, csize);
             gfunc_set_param(sym, param_addr, 0);
         } else {
             int pbt = type->t & VT_BTYPE;
-            if (size > 9) size = 9;
-            loc -= 9;
+            if (size > XLEN) size = XLEN;
+            loc -= XLEN;
             param_addr = loc;
             if (areg < 8) {
                 if (pbt == VT_FLOAT || pbt == VT_DOUBLE || pbt == VT_LDOUBLE)
@@ -840,7 +1066,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
             } else {
                 /* 第 9 个及以后：参数块槽（块内索引=显式参数序号，不含
                    隐藏 sret）。浮点也按 9-tryte raw 搬运，保位型。 */
-                tri_load_t6(TRI_T0, pidx * 9);
+                tri_load_t6(TRI_T0, pidx * XLEN);
                 tri_store_s0(param_addr, TRI_T0, 2);
             }
             gfunc_set_param(sym, param_addr, 0);
@@ -853,13 +1079,13 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     func_va_list_ofs = 0;
     num_va_regs = 0;
     if (func_var) {
-        int off = pidx * 9;
-        loc -= 9;
+        int off = pidx * XLEN;
+        loc -= XLEN;
         func_va_list_ofs = loc;
         if (off <= TRI_IMM7_MAX)
             TRI_ADDI(TRI_T0, TRI_T6, off);
         else {
-            tri_load_imm_hw(TRI_T1, (unsigned __int128)off);
+            tri_load_imm_hw(TRI_T1, tri_u128_from_i64((int64_t)off));
             o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_T6,
                         TRI_ADD_FUNCT, TRI_T0));
         }
@@ -871,7 +1097,7 @@ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret,
                        int *ret_align, int *regsize)
 {
     int align, size = type_size(vt, &align);
-    *ret_align = 1; *regsize = 9;
+    *ret_align = 1; *regsize = XLEN;
     /* 方言 ABI：所有 struct 返回一律 sret（隐藏 a0 指针），与 trirv_cc
        的 FUNC_SRET 判定一致；不能因 size<=9 改走寄存器返回，否则两列
        struct 返回 ABI 分叉。 */
@@ -894,19 +1120,19 @@ ST_FUNC void gfunc_epilog(void)
     int d, saved_ind;
     long long total;
 
-    d = ((-loc + 8) / 9) * 9;                    /* 9-tryte 对齐帧大小 */
-    total = (long long)d + 18;                   /* 帧 + 保存槽（s0@0,ra@9） */
+    d = ((-loc + XLEN - 1) / XLEN) * XLEN;       /* 字对齐帧大小 */
+    total = (long long)d + 2 * XLEN;             /* 帧 + 保存槽（s0@0,ra@XLEN） */
 
     /* 向上栈：s0 = 旧 sp + d + 18；局部/形参 s0+负偏移落在帧内。
        epilog：sp = s0 - (d+18) = 旧 sp，恢复 s0/ra 后返回。 */
     if (total <= TRI_IMM7_MAX) {
         TRI_ADDI(TRI_SP, TRI_S0, -(int)total);
     } else {
-        tri_load_imm_hw(TRI_T1, (unsigned __int128)total);
+        tri_load_imm_hw(TRI_T1, tri_u128_from_i64((int64_t)total));
         o(TRI_ENC_R(TRI_SUB_OP, TRI_SUB_FUNCT2, TRI_T1, TRI_S0,
                     TRI_SUB_FUNCT, TRI_SP));
     }
-    o(TRI_ENC_I(TRI_OP_LOAD, 9, TRI_SP, 2, TRI_RA));      /* LW ra,9(sp) */
+    o(TRI_ENC_I(TRI_OP_LOAD, XLEN, TRI_SP, 2, TRI_RA));    /* LW ra,XLEN(sp) */
     o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_SP, 2, TRI_S0));      /* LW s0,0(sp) */
     TRI_JALR(0, TRI_RA);
 
@@ -915,18 +1141,18 @@ ST_FUNC void gfunc_epilog(void)
     int pstart = ind;
     if (total <= TRI_IMM7_MAX) {
         o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_S0, TRI_SP, 2));  /* SW s0,0(sp) */
-        o(TRI_ENC_S(TRI_OP_STORE, 9, TRI_RA, TRI_SP, 2));  /* SW ra,9(sp) */
+        o(TRI_ENC_S(TRI_OP_STORE, XLEN, TRI_RA, TRI_SP, 2));  /* SW ra,XLEN(sp) */
         TRI_ADDI(TRI_S0, TRI_SP, (int)total);              /* s0 = S+d+18 */
         TRI_ADDI(TRI_SP, TRI_SP, d);                       /* sp = S+d */
     } else {
         /* 大帧：先存 s0/ra，再物化帧顶 S+d */
-        tri_load_imm_hw(TRI_T1, (unsigned __int128)d);
+        tri_load_imm_hw(TRI_T1, tri_u128_from_i64((int64_t)d));
         o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_S0, TRI_SP, 2));
-        o(TRI_ENC_S(TRI_OP_STORE, 9, TRI_RA, TRI_SP, 2));
+        o(TRI_ENC_S(TRI_OP_STORE, XLEN, TRI_RA, TRI_SP, 2));
         o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
                     TRI_ADD_FUNCT, TRI_T0));               /* t0 = S+d */
         TRI_ADDI(TRI_SP, TRI_T0, 0);                       /* sp = S+d */
-        TRI_ADDI(TRI_S0, TRI_T0, 18);                      /* s0 = S+d+18 */
+        TRI_ADDI(TRI_S0, TRI_T0, 2 * XLEN);                /* s0 = S+d+2*XLEN */
     }
     while (ind - pstart < 20 * 4) TRI_NOP();
     ind = saved_ind;
@@ -976,7 +1202,7 @@ ST_FUNC void gfunc_call(int nb_args)
     if (explicit_n < 0)
         explicit_n = 0;
     need_block = variadic || explicit_n > nreg;
-    block_bytes = need_block ? explicit_n * 9 : 0;
+    block_bytes = need_block ? explicit_n * XLEN : 0;
 
     for (i = 0; i < nb_args; i++) {
         int bt = vtop[-nb_args + 1 + i].type.t & VT_BTYPE;
@@ -1005,17 +1231,17 @@ ST_FUNC void gfunc_call(int nb_args)
                 gaddrof();               /* struct 实参传地址 */
                 vtop->type.t = VT_PTR;   /* 让 gv 真正加载地址值 */
                 gv(RC_INT);
-                tri_store_sp(block_off + slot * 9, ireg(vtop->r));
+                tri_store_sp(block_off + slot * XLEN, ireg(vtop->r));
             } else if (is_float[ii]) {
                 int fr = (ii < 8) ? ii : -1;
                 gv(fr >= 0 ? RC_F(fr) : RC_FLOAT);
                 {
                     int fidx = freg(vtop->r);
-                    tri_fstore_sp(block_off + slot * 9, fidx);
+                    tri_fstore_sp(block_off + slot * XLEN, fidx);
                 }
             } else {
                 gv(RC_INT);
-                tri_store_sp(block_off + slot * 9, ireg(vtop->r));
+                tri_store_sp(block_off + slot * XLEN, ireg(vtop->r));
             }
         } else {
             if (abt == VT_STRUCT) {
@@ -1043,9 +1269,9 @@ ST_FUNC void gfunc_call(int nb_args)
         for (s = 0; s < nreg && s < explicit_n; s++) {
             int abs = hidden + s;
             if (is_float[abs])
-                tri_fload_sp(abase + s, block_off + s * 9);
+                tri_fload_sp(abase + s, block_off + s * XLEN);
             else
-                tri_load_sp(10 + abase + s, block_off + s * 9);
+                tri_load_sp(10 + abase + s, block_off + s * XLEN);
         }
         tri_sp_addr(TRI_T6, block_off);  /* t6 = 参数块基址（sp-block） */
     }
@@ -1254,13 +1480,17 @@ ST_FUNC void gen_opf(int op)
         /* -x = 0 - x（TriRV 无 FNEG；FCVT.F 读整数 0 产 +0.0）。
            记档：-(-0.0) = +0.0（IEEE 要求 -0.0）——ISA 语义边界。 */
         int fr = freg(gv(RC_FLOAT));
-        int zd;
-        vtop--;
+        int zd, fd;
+        /* 先在 x 仍存活时分配目标：若先 vtop-- 再 get_reg，分配器会复用
+           x 的寄存器，FCVT.F 清零后 0-x 变成 0-0=0（raw 全零实证）。
+           binary op 单指令可 dest==src，unary 是两条指令，不能复用。 */
         zd = get_reg(RC_FLOAT);
-        vtop++;
         vtop->r = zd;
-        o(TRI_ENC_R(TRI_FCVT_F_OP, TRI_FCVT_F_FUNCT2, 0, 0, TRI_FCVT_F_FUNCT, zd)); /* FCVT.F zd,zero */
-        o(TRI_ENC_R(TRI_FSUB_OP, TRI_FSUB_FUNCT2, fr, zd, TRI_FSUB_FUNCT, zd));  /* zd = 0-x */
+        /* 坑实录：zd 是 tcc 槽位 8..15，须经 freg() 映射到物理 0..7 再编码，
+           否则 rd/rs1 字段溢出（-x 返回 +x，raw 逐位实证）。 */
+        fd = freg(zd);
+        o(TRI_ENC_R(TRI_FCVT_F_OP, TRI_FCVT_F_FUNCT2, 0, 0, TRI_FCVT_F_FUNCT, fd)); /* FCVT.F fd,zero */
+        o(TRI_ENC_R(TRI_FSUB_OP, TRI_FSUB_FUNCT2, fr, fd, TRI_FSUB_FUNCT, fd));  /* fd = 0-x */
         return;
     }
     /* 比较族用显式列举（坑实录：tcc token 顺序 GE=0x9d 在 LE/GT 之前——
@@ -1434,7 +1664,7 @@ ST_FUNC void gen_va_arg(CType *t)
     r0 = ireg(gv(RC_INT));                 /* r0 = &ap（vtop 标记活跃） */
     r1 = get_reg(RC_INT);                  /* 当前变参地址（结果左值） */
     o(TRI_ENC_I(TRI_OP_LOAD, 0, r0, 2, ireg(r1)));       /* LW r1,0(r0) */
-    TRI_ADDI(TRI_T1, ireg(r1), 9);                        /* t1 = ap + 9（scratch） */
+    TRI_ADDI(TRI_T1, ireg(r1), XLEN);                     /* t1 = ap + XLEN（scratch） */
     o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_T1, r0, 2));        /* SW t1,0(r0) */
     vtop[0].r = r1 | VT_LVAL;              /* 结果 lvalue 最后落位 */
     vtop[0].type = *t;

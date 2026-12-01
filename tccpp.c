@@ -46,11 +46,12 @@ ST_DATA int pp_expr;
 #ifdef TCC_TARGET_TRIRV
 /* 45-trit 字面量侧表：CValue 只有 64-bit 槽，>2^64 的值存这里，
  * token/SValue 只带索引（VT_BIGLIT），codegen 用 tri_load_imm_hw 物化。 */
-#define TRI_BIG_P45 ((unsigned __int128)3486784401ULL * 3486784401ULL * 243ULL)
-static unsigned __int128 *tri_big_tab;
+/* 3^45 = 0xa0_00000000000000 + ...；limb 常量见 tri-wide.h。 */
+#define TRI_BIG_P45 tri_u128_make(0xa0u, 0x275329fd09495753ULL)
+static tri_u128 *tri_big_tab;
 static int tri_big_n, tri_big_cap;
 
-ST_FUNC int tri_biglit_add(unsigned __int128 v)
+ST_FUNC int tri_biglit_add(tri_u128 v)
 {
     if (tri_big_n >= tri_big_cap) {
         tri_big_cap = tri_big_cap ? tri_big_cap * 2 : 16;
@@ -60,10 +61,10 @@ ST_FUNC int tri_biglit_add(unsigned __int128 v)
     return tri_big_n++;
 }
 
-ST_FUNC unsigned __int128 tri_biglit_get(int idx)
+ST_FUNC tri_u128 tri_biglit_get(int idx)
 {
     if (idx < 0 || idx >= tri_big_n)
-        return 0;
+        return tri_u128_make(0, 0);
     return tri_big_tab[idx];
 }
 #endif
@@ -164,19 +165,25 @@ ST_FUNC void expect(const char *msg)
 #define TOKSYM_TAL_SIZE (256 * 1024) /* allocator for TokenSym in table_ident */
 #define TOKSTR_TAL_SIZE (256 * 1024) /* allocator for TokenString instances */
 
+#ifdef __TRIRV__
+typedef __tryte tal_byte;   /* 1-tryte 字节（binary_c guest）；host 用 uint8_t */
+#else
+typedef uint8_t tal_byte;
+#endif
+
 typedef struct TinyAlloc {
-    uint8_t *p;
-    uint8_t *bufend;
+    tal_byte *p;
+    tal_byte *bufend;
     struct TinyAlloc *next;
     unsigned nb_allocs;
     unsigned size;
 #if TAL_INFO
     unsigned nb_peak;
     unsigned nb_total;
-    uint8_t *peak_p;
+    tal_byte *peak_p;
 #endif
     union {
-        uint8_t buffer[1];
+        tal_byte buffer[1];
         size_t _aligner_;
     };
 } TinyAlloc;
@@ -225,7 +232,7 @@ tail_call:
             (al->peak_p - al->buffer) * 100.0 / (al->bufend - al->buffer));
 #endif
     if (al->nb_allocs > 0) {
-        uint8_t *p;
+        tal_byte *p;
         fprintf(stderr, "TAL_DEBUG: memory leak %d chunk(s)\n", al->nb_allocs);
         p = al->buffer;
         while (p < al->p) {
@@ -267,7 +274,7 @@ static void tal_free_impl(TinyAlloc **pal, void *p TAL_DEBUG_PARAMS)
         header->line_num = -header->line_num;
 #endif
     al = *pal;
-    while ((uint8_t*)p < al->buffer || (uint8_t*)p > al->bufend)
+    while ((tal_byte*)p < al->buffer || (tal_byte*)p > al->bufend)
         al = *(pal = &al->next);
     if (0 == --al->nb_allocs) {
         *pal = al->next;
@@ -279,8 +286,8 @@ static void tal_free_impl(TinyAlloc **pal, void *p TAL_DEBUG_PARAMS)
             al->p = al->buffer;
             al->next = *top, *top = al;
         }
-    } else if ((uint8_t*)p + header->size == al->p) {
-        al->p = (uint8_t*)header;
+    } else if ((tal_byte*)p + header->size == al->p) {
+        al->p = (tal_byte*)header;
     }
 }
 
@@ -293,17 +300,17 @@ static void *tal_realloc_impl(TinyAlloc **pal, void *p, unsigned size TAL_DEBUG_
 
     if (p) {
         /* reallpc case */
-        while ((uint8_t*)p < al->buffer || (uint8_t*)p > al->bufend)
+        while ((tal_byte*)p < al->buffer || (tal_byte*)p > al->bufend)
             al = al->next;
         header = (tal_header_t *)p - 1;
-        if ((uint8_t*)p + header->size == al->p)
-            al->p = (uint8_t*)header; /* maybe reuse */
+        if ((tal_byte*)p + header->size == al->p)
+            al->p = (tal_byte*)header; /* maybe reuse */
         if (al->p + adj_size > al->bufend) {
             ret = tal_realloc(pal, 0, size);
             memcpy(ret, p, header->size);
             tal_free(pal, p);
             return ret;
-        } else if (al->p != (uint8_t*)header) {
+        } else if (al->p != (tal_byte*)header) {
             memcpy((tal_header_t*)al->p + 1, p, header->size);
 #if TAL_DEBUG
             header->line_num = -header->line_num;
@@ -359,7 +366,7 @@ static void cstr_realloc(CString *cstr, int new_size)
         size = 8; /* no need to allocate a too small first string */
     while (size < new_size)
         size = size * 2;
-    cstr->data = tcc_realloc(cstr->data, size);
+    cstr->data = tcc_realloc(cstr->data, size * sizeof(char));
     cstr->size_allocated = size;
 }
 
@@ -402,7 +409,7 @@ ST_FUNC void cstr_cat(CString *cstr, const char *str, int len)
     size = cstr->size + len;
     if (size > cstr->size_allocated)
         cstr_realloc(cstr, size);
-    memmove(cstr->data + cstr->size, str, len);
+    memmove(cstr->data + cstr->size, str, len * sizeof(char));
     cstr->size = size;
 }
 
@@ -501,7 +508,7 @@ static TokenSym *tok_alloc_new(TokenSym **pts, const char *str, int len)
         table_ident = ptable;
     }
 
-    ts = tal_realloc(&toksym_alloc, 0, sizeof(TokenSym) + len);
+    ts = tal_realloc(&toksym_alloc, 0, sizeof(TokenSym) + (len + 1) * sizeof(char));
     table_ident[i] = ts;
     ts->tok = tok_ident++;
     ts->sym_define = NULL;
@@ -510,7 +517,7 @@ static TokenSym *tok_alloc_new(TokenSym **pts, const char *str, int len)
     ts->sym_identifier = NULL;
     ts->len = len;
     ts->hash_next = NULL;
-    memcpy(ts->str, str, len);
+    memcpy(ts->str, str, len * sizeof(char));
     ts->str[len] = '\0';
     *pts = ts;
     return ts;
@@ -537,7 +544,7 @@ ST_FUNC TokenSym *tok_alloc(const char *str, int len)
         ts = *pts;
         if (!ts)
             break;
-        if (ts->len == len && !memcmp(ts->str, str, len))
+        if (ts->len == len && !memcmp(ts->str, str, len * sizeof(char)))
             return ts;
         pts = &(ts->hash_next);
     }
@@ -680,7 +687,12 @@ static int handle_eob(void)
 #else
             len = IO_BUF_SIZE;
 #endif
+#ifdef __TRIRV_BINCHAR__
+            /* binary_c guest：源文件 octet → _BinChar（双 tryte）视图 */
+            len = read8(bf->fd, bf->buffer, len);
+#else
             len = read(bf->fd, bf->buffer, len);
+#endif
             if (len < 0)
                 len = 0;
         } else {
@@ -1192,11 +1204,11 @@ static void tok_str_add2(TokenString *s, int t, CValue *cv)
         {
             /* Insert the string into the int array. */
             size_t nb_words =
-                1 + (cv->str.size + sizeof(int) - 1) / sizeof(int);
+                1 + (cv->str.size * sizeof(char) + sizeof(int) - 1) / sizeof(int);
             if (len + nb_words >= s->allocated_len)
                 str = tok_str_realloc(s, len + nb_words + 1);
             str[len] = cv->str.size;
-            memcpy(&str[len + 1], cv->str.data, cv->str.size);
+            memcpy(&str[len + 1], cv->str.data, cv->str.size * sizeof(char));
             len += nb_words;
         }
         break;
@@ -1281,7 +1293,7 @@ static inline void tok_get(int *t, const int **pp, CValue *cv)
     case TOK_PPSTR:
         cv->str.size = *p++;
         cv->str.data = (char*)p;
-        p += (cv->str.size + sizeof(int) - 1) / sizeof(int);
+        p += (cv->str.size * sizeof(char) + sizeof(int) - 1) / sizeof(int);
         break;
     case TOK_CDOUBLE:
     case TOK_CLLONG:
@@ -1442,7 +1454,7 @@ static int parse_include(TCCState *s1, int do_next, int test)
 	}
         c = p[0];
         /* remove '<>|""' */
-        memmove(p, p + 1, i - 1), p[i - 1] = 0;
+        memmove(p, p + 1, (i - 1) * sizeof(char)), p[i - 1] = 0;
     }
 
     if (!test)
@@ -1799,8 +1811,8 @@ static CachedInclude *search_cached_include(TCCState *s1, const char *filename, 
     if (!add)
         return NULL;
 
-    e = tcc_malloc(sizeof(CachedInclude) + (len = strlen(filename)));
-    memcpy(e->filename, filename, len + 1);
+    e = tcc_malloc(sizeof(CachedInclude) + (len = strlen(filename)) * sizeof(char));
+    memcpy(e->filename, filename, (len + 1) * sizeof(char));
     e->ifndef_macro = e->once = 0;
     dynarray_add(&s1->cached_includes, &s1->nb_cached_includes, e);
     /* add in hash table */
@@ -2143,7 +2155,7 @@ static void embed_emit(TCCState *s1, FILE *f, EmbedParams *p)
             cstr_cat(&cs, p->if_empty.data, -1);
             fclose(f);
             tcc_open_bf(s1, ":embed:", cs.size);
-            memcpy(file->buffer, cs.data, cs.size);
+            memcpy(file->buffer, cs.data, cs.size * sizeof(char));
             cstr_free(&cs);
             if (s1->include_stack_ptr
                     >= s1->include_stack + INCLUDE_STACK_SIZE)
@@ -2170,7 +2182,7 @@ static void embed_emit(TCCState *s1, FILE *f, EmbedParams *p)
     /* tcc_open_bf() takes the length without a terminator and puts CH_EOB
        right after it, and the lexer pops back to the outer file at EOF. */
     tcc_open_bf(s1, ":embed:", cs.size);
-    memcpy(file->buffer, cs.data, cs.size);
+    memcpy(file->buffer, cs.data, cs.size * sizeof(char));
     cstr_free(&cs);
     /* Register the nested buffer like #include does, otherwise the lexer
        treats its EOF as end of the whole input instead of popping back. */
@@ -2665,7 +2677,7 @@ static void parse_string(const char *s, int len)
     sep = *s++;
     len -= 2;
     if (len >= sizeof buf)
-        p = tcc_malloc(len + 1);
+        p = tcc_malloc((len + 1) * sizeof(char));
     memcpy(p, s, len);
     p[len] = 0;
 
@@ -2942,7 +2954,7 @@ static void parse_number(const char *p)
     } else {
         unsigned long long n, n1;
 #if defined TCC_TARGET_TRIRV
-        unsigned __int128 w = 0;
+        tri_u128 w = tri_u128_make(0, 0);
         int wov = 0;
 #endif
         int lcount, ucount, usuf, ov = 0;
@@ -2970,11 +2982,19 @@ static void parse_number(const char *p)
             if (t >= b)
                 tcc_error("invalid digit");
 #if defined TCC_TARGET_TRIRV
-            if (wov || w > (TRI_BIG_P45 - 1 - (unsigned)t) / (unsigned)b)
+            if (wov
+                || tri_u128_cmpu(w,
+                       tri_u128_udiv(
+                           tri_u128_sub(TRI_BIG_P45,
+                               tri_u128_add(tri_u128_from_u64(1),
+                                            tri_u128_from_u64((unsigned)t))),
+                           tri_u128_from_u64((unsigned)b))) > 0)
                 wov = 1;
             else
-                w = w * (unsigned)b + (unsigned)t;
-            n = (unsigned long long)w;
+                w = tri_u128_add(
+                        tri_u128_mul(w, tri_u128_from_u64((unsigned)b)),
+                        tri_u128_from_u64((unsigned)t));
+            n = (unsigned long long)tri_u128_to_u64(w);
 #else
             n1 = n;
             n = n * b + t;
@@ -3046,7 +3066,7 @@ static void parse_number(const char *p)
 #if defined TCC_TARGET_TRIRV
         if (wov)
             tcc_error("integer constant exceeds 45-trit word (3^45)");
-        if (w > 0xFFFFFFFFFFFFFFFFULL) {
+        if (!tri_u128_is_zero(tri_u128_shr(w, 64))) {
             int idx = tri_biglit_add(w);
             tok = TOK_CBIG;
             tokc.i = ((uint64_t)idx << 2) | (usuf ? 1 : 0);
@@ -3217,7 +3237,7 @@ maybe_newline:
                 ts = *pts;
                 if (!ts)
                     break;
-                if (ts->len == len && !memcmp(ts->str, p1, len))
+                if (ts->len == len && !memcmp(ts->str, p1, len * sizeof(char)))
                     goto token_found;
                 pts = &(ts->hash_next);
             }
@@ -3732,7 +3752,7 @@ static inline int *macro_twosharps(const int *ptr0)
         if (tokcstr.size) {
             cstr_ccat(&tokcstr, 0);
             tcc_open_bf(tcc_state, ":paste:", tokcstr.size);
-            memcpy(file->buffer, tokcstr.data, tokcstr.size);
+            memcpy(file->buffer, tokcstr.data, tokcstr.size * sizeof(char));
             tok_flags = 0; /* don't interpret '#' */
             for (n = 0;;n = l) {
                 next_nomacro();
@@ -4261,7 +4281,6 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
 ST_FUNC void preprocess_start(TCCState *s1, int filetype)
 {
     int is_asm = !!(filetype & (AFF_TYPE_ASM|AFF_TYPE_ASMPP));
-
     tccpp_new(s1);
 
     s1->include_stack_ptr = s1->include_stack;
@@ -4287,7 +4306,7 @@ ST_FUNC void preprocess_start(TCCState *s1, int filetype)
         //printf("%.*s\n", cstr.size, (char*)cstr.data);
         *s1->include_stack_ptr++ = file;
         tcc_open_bf(s1, "<command line>", cstr.size);
-        memcpy(file->buffer, cstr.data, cstr.size);
+        memcpy(file->buffer, cstr.data, cstr.size * sizeof(char));
         cstr_free(&cstr);
     }
     parse_flags = is_asm ? PARSE_FLAG_ASM_FILE : 0;
@@ -4326,14 +4345,12 @@ ST_FUNC void tccpp_new(TCCState *s)
 
     for(i = 128; i<256; i++)
         set_idnum(i, IS_ID);
-
     /* init allocators */
     tal_new(&toksym_alloc, TOKSYM_TAL_SIZE);
     tal_new(&tokstr_alloc, TOKSTR_TAL_SIZE);
 
     memset(hash_ident, 0, TOK_HASH_SIZE * sizeof(TokenSym *));
     memset(s->cached_includes_hash, 0, sizeof s->cached_includes_hash);
-
     cstr_new(&tokcstr);
     cstr_new(&cstr_buf);
     cstr_realloc(&cstr_buf, STRING_MAX_SIZE);
@@ -4341,7 +4358,6 @@ ST_FUNC void tccpp_new(TCCState *s)
     tok_str_realloc(&unget_buf, TOKSTR_MAX_SIZE);
     tok_str_new(&tokstr_buf);
     tok_str_realloc(&tokstr_buf, TOKSTR_MAX_SIZE);
-
     tok_ident = TOK_IDENT;
     p = tcc_keywords;
     while (*p) {
@@ -4354,7 +4370,6 @@ ST_FUNC void tccpp_new(TCCState *s)
         tok_alloc(p, r - p - 1);
         p = r;
     }
-
     /* we add dummy defines for some special macros to speed up tests
        and to have working defined() */
     define_push(TOK___LINE__, MACRO_OBJ, NULL, NULL);

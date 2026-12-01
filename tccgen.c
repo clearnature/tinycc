@@ -89,6 +89,7 @@ ST_DATA int func_ind; /* function start address */
 static int func_old;
 ST_DATA const char *funcname;
 ST_DATA CType int_type, func_old_type, char_type, char_pointer_type;
+ST_DATA CType byte_pointer_type;
 static CString initstr;
 
 #if PTR_SIZE == 4
@@ -102,9 +103,22 @@ static CString initstr;
 #define VT_PTRDIFF_T (VT_LONG | VT_LLONG)
 #endif
 
+/* B2.2a/B2.2b：binary-int / binary-char 试验 profile。 */
+ST_DATA int tri_binary_int;
+ST_DATA int tri_binary_char;
+static int tri_binary_int_init;
+ST_FUNC void tri_lang_mode_reset(void) { tri_binary_int_init = 0; tri_binary_int = 0; }
+
+
 static struct switch_t {
     struct case_t {
         int64_t v1, v2;
+#ifdef TCC_TARGET_TRIRV
+        /* P2a：45-trit case 域。q 是 raw 字域 [0,3^45)；b 标记端点
+           来自 BIGLIT（需经侧表物化，不能用 64-bit vpush64）。 */
+        tri_u128 q1, q2;
+        int b1, b2;
+#endif
         int ind, line;
     } **p; int n; /* list of case ranges */
     int def_sym; /* default symbol */
@@ -148,6 +162,7 @@ static void block(int flags);
 #define STMT_COMPOUND 2
 
 static void gen_cast(CType *type);
+static void gen_binop(int op);
 static void bitint_narrow(void);
 static void gen_cast_s(int t);
 static inline CType *pointed_type(CType *type);
@@ -185,6 +200,7 @@ static void expr_const1(void);
 static void vpush64(int ty, unsigned long long v);
 static void vpush(CType *type);
 static int gvtst(int inv, int t);
+static void binint_to_native_index(void);
 static void gen_inline_functions(TCCState *s);
 static void free_inline_functions(TCCState *s);
 static void skip_or_save_block(TokenString **str);
@@ -415,11 +431,27 @@ ST_FUNC void tccgen_init(TCCState *s1)
     /* define some often used types */
     int_type.t = VT_INT;
 
+#ifdef TCC_TARGET_TRIRV
+    {
+        const char *e = getenv("TRV_BINARY_CHAR");
+        tri_binary_char = e && *e && *e != '0';
+    }
+#endif
+
     char_type.t = VT_BYTE;
+#ifdef TCC_TARGET_TRIRV
+    if (tri_binary_char)
+        char_type.t = VT_INT | VT_UNSIGNED | VT_BINCHAR;
+#endif
     if (s1->char_is_unsigned)
         char_type.t |= VT_UNSIGNED;
     char_pointer_type = char_type;
     mk_pointer(&char_pointer_type);
+    /* 字段偏移以 tryte 计；不能用 char* 做加法（binary-char 下
+       sizeof(char)=2 会把偏移再乘 2）。用 1-tryte 指针。 */
+    byte_pointer_type.t = VT_BYTE | VT_UNSIGNED;
+    byte_pointer_type.ref = NULL;
+    mk_pointer(&byte_pointer_type);
 
     func_old_type.t = VT_FUNC;
     func_old_type.ref = sym_push(SYM_FIELD, &int_type, 0, 0);
@@ -968,7 +1000,7 @@ static void vpush(CType *type)
 static void vpush64(int ty, unsigned long long v)
 {
     CValue cval;
-    CType ctype;
+    CType ctype = {0};
     ctype.t = ty;
     ctype.ref = NULL;
     cval.i = v;
@@ -1002,7 +1034,7 @@ ST_FUNC void vset(CType *type, int r, int v)
 
 static void vseti(int r, int v)
 {
-    CType type;
+    CType type = {0};
     type.t = VT_INT;
     type.ref = NULL;
     vset(&type, r, v);
@@ -1025,11 +1057,13 @@ static void vdup(void)
 ST_FUNC void vrotb(int n)
 {
     SValue tmp;
+    int i;
     if (--n < 1)
         return;
     vcheck_cmp();
     tmp = vtop[-n];
-    memmove(vtop - n, vtop - n + 1, sizeof *vtop * n);
+    for (i = 0; i < n; i++)
+        vtop[-n + i] = vtop[-n + i + 1];
     vtop[0] = tmp;
 }
 
@@ -1037,11 +1071,13 @@ ST_FUNC void vrotb(int n)
 ST_FUNC void vrott(int n)
 {
     SValue tmp;
+    int i;
     if (--n < 1)
         return;
     vcheck_cmp();
     tmp = vtop[0];
-    memmove(vtop - n + 1, vtop - n, sizeof *vtop * n);
+    for (i = n; i > 0; i--)
+        vtop[-n + i] = vtop[-n + i - 1];
     vtop[-n] = tmp;
 }
 
@@ -1094,6 +1130,12 @@ static void gvtst_set(int inv, int t)
     if (vtop->r != VT_CMP) {
         vpushi(0);
         gen_op(TOK_NE);
+        /* _BinInt 比较物化成 0/1 寄存器值，不产生 VT_CMP；再对
+           该值做一次零测试，让分支拿到真实标志位（旧代码误读 c.i）。 */
+        if (vtop->r != VT_CMP && (vtop->r & VT_VALMASK) < VT_CONST) {
+            vpushi(0);
+            gen_op(TOK_NE);
+        }
         if (vtop->r != VT_CMP) /* must be VT_CONST then */
             vset_VT_CMP(vtop->c.i != 0);
     }
@@ -1203,6 +1245,14 @@ ST_FUNC Sym *external_helper_sym(int v)
 ST_FUNC void vpush_helper_func(int v)
 {
     vpushsym(&func_old_type, external_helper_sym(v));
+}
+
+/* B1.1：按名字构造 helper（不把 __bin_* 注册成关键字，用户可声明同名）。 */
+ST_FUNC void vpush_helper_name(const char *name)
+{
+    CType ct = { VT_ASM_FUNC, NULL };
+    int tok = tok_alloc_const(name);
+    vpushsym(&func_old_type, external_global_sym(tok, &ct));
 }
 
 /* Merge symbol attributes.  */
@@ -1693,7 +1743,7 @@ static void gen_bounded_ptr_deref(void)
 /* generate lvalue bound code */
 static void gbound(void)
 {
-    CType type1;
+    CType type1 = {0};
 
     vtop->r &= ~VT_MUSTBOUND;
     /* if lvalue, then use checking code before dereferencing */
@@ -1893,7 +1943,7 @@ ST_FUNC int gv(int rc)
 
     /* NOTE: get_reg can modify vstack[] */
     if (vtop->type.t & VT_BITFIELD) {
-        CType type;
+        CType type = {0};
 
         bit_pos = BIT_POS(vtop->type.t);
         bit_size = BIT_SIZE(vtop->type.t);
@@ -2415,34 +2465,43 @@ static int gen_opic_lt(uint64_t a, uint64_t b)
  * 45-trit 域逐 trit 运算，__int128 全域（3^45 ≈ 2.95e21 < 2^96）。
  * 负 int64 常量先映回 raw（+3^45）。结果 ≥ 2^63 装不回 CValue.i，
  * 由调用方回退 general_case（寄存器全域运行时）。 */
-#define TRI_FOLD_P45 (__int128)3486784401LL * (__int128)3486784401LL * 243
+#define TRI_FOLD_P45 tri_u128_make(0xa0u, 0x275329fd09495753ULL)
+#define TRI_U3 tri_u128_from_u64(3)
 
-static unsigned __int128 tri_fold_raw(int64_t v)
+static tri_u128 tri_fold_raw(int64_t v)
 {
-    unsigned __int128 r = (unsigned __int128)v;
-    if (v < 0) r += TRI_FOLD_P45;
+    tri_u128 r = tri_u128_from_i64(v);
+    if (v < 0)
+        r = tri_u128_add(r, TRI_FOLD_P45);
     return r;
 }
 
-static unsigned __int128 tri_pow3(int k)
+static tri_u128 tri_pow3(int k)
 {
-    unsigned __int128 r = 1;
+    tri_u128 r = tri_u128_from_u64(1);
     int i;
-    for (i = 0; i < k; i++) r *= 3;
+    for (i = 0; i < k; i++)
+        r = tri_u128_mul(r, TRI_U3);
     return r;
 }
 
-static unsigned __int128 tri_fold_tritwise(unsigned __int128 a, unsigned __int128 b, int op)
+static tri_u128 tri_fold_tritwise(tri_u128 a, tri_u128 b, int op)
 {
-    unsigned __int128 r = 0, p = 1;
+    tri_u128 r = tri_u128_from_u64(0), p = tri_u128_from_u64(1);
     int i;
     for (i = 0; i < 45; i++) {
-        unsigned __int128 ta = a % 3, tb = b % 3, t;
-        a /= 3; b /= 3;
+        uint64_t ta = tri_u128_to_u64(tri_u128_umod(a, TRI_U3));
+        uint64_t tb = tri_u128_to_u64(tri_u128_umod(b, TRI_U3));
+        uint64_t t;
+        a = tri_u128_udiv(a, TRI_U3);
+        b = tri_u128_udiv(b, TRI_U3);
         if (op == 0) t = ta < tb ? ta : tb;        /* & = TAND 逐 trit min */
         else if (op == 1) t = ta > tb ? ta : tb;   /* | = TOR 逐 trit max */
-        else t = (ta + tb) % 3;                    /* ^ = XOR 逐 trit mod-3 */
-        r += t * p; p *= 3;
+        else t = tri_u128_to_u64(tri_u128_umod(
+                     tri_u128_add(tri_u128_from_u64(ta),
+                                  tri_u128_from_u64(tb)), TRI_U3));
+        r = tri_u128_add(r, tri_u128_mul(tri_u128_from_u64(t), p));
+        p = tri_u128_mul(p, TRI_U3);
     }
     return r;
 }
@@ -2482,13 +2541,13 @@ static void gen_opic(int op)
            XOR 不自反：a^a = 逐 trit 2a mod 3 ≠ 0。 */
         case '&': case '^': case '|':
             {
-                unsigned __int128 rr =
+                tri_u128 rr =
                     tri_fold_tritwise(tri_fold_raw((int64_t)l1),
                                       tri_fold_raw((int64_t)l2),
                                       op == '&' ? 0 : op == '|' ? 1 : 2);
-                if (rr >= (unsigned __int128)1 << 63)
+                if (tri_u128_cmpu(rr, tri_u128_shl(tri_u128_from_u64(1), 63)) >= 0)
                     goto general_case;
-                l1 = (uint64_t)rr;
+                l1 = tri_u128_to_u64(rr);
             }
             break;
 #else
@@ -2523,19 +2582,22 @@ static void gen_opic(int op)
         case TOK_SHL:
             if (l2 > 44) goto general_case;
             {
-                unsigned __int128 rr = tri_fold_raw((int64_t)l1) * tri_pow3((int)l2);
-                rr %= TRI_FOLD_P45;
-                if (rr >= (unsigned __int128)1 << 63) goto general_case;
-                l1 = (uint64_t)rr;
+                tri_u128 rr = tri_u128_mul(tri_fold_raw((int64_t)l1),
+                                           tri_pow3((int)l2));
+                rr = tri_u128_umod(rr, TRI_FOLD_P45);
+                if (tri_u128_cmpu(rr, tri_u128_shl(tri_u128_from_u64(1), 63)) >= 0)
+                    goto general_case;
+                l1 = tri_u128_to_u64(rr);
             }
             break;
         case TOK_SHR:
             if (l2 > 44) goto general_case;
-            l1 = (uint64_t)(tri_fold_raw((int64_t)l1) / tri_pow3((int)l2));
+            l1 = tri_u128_to_u64(tri_u128_udiv(tri_fold_raw((int64_t)l1),
+                                               tri_pow3((int)l2)));
             break;
         case TOK_SAR:
             if (l2 > 44) goto general_case;
-            l1 = (uint64_t)((int64_t)l1 / (int64_t)tri_pow3((int)l2));  /* C / 向零截断 = SRA 口径 */
+            l1 = (uint64_t)((int64_t)l1 / tri_u128_to_i64(tri_pow3((int)l2)));  /* C / 向零截断 = SRA 口径 */
             break;
 #else
         case TOK_SHL: l1 <<= (l2 & shm); break;
@@ -3179,6 +3241,22 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
         } else {
             type.t = VT_FLOAT;
         }
+    } else if (IS_BININT(t1) || IS_BININT(t2)) {
+        /* binary_c：?: 等普通类型组合也要保留 _BinInt 宽度/符号，
+           否则分支常量被当原生 45-trit int 重解释。 */
+        int w1 = IS_BININT(t1) ? BININT_WIDTH(t1) : 32;
+        int w2 = IS_BININT(t2) ? BININT_WIDTH(t2) : 32;
+        int u1 = IS_BININT(t1) ? !!(t1 & VT_UNSIGNED) : !!(t1 & VT_UNSIGNED);
+        int u2 = IS_BININT(t2) ? !!(t2 & VT_UNSIGNED) : !!(t2 & VT_UNSIGNED);
+        int w, u;
+        if (u1 == u2)
+            w = w1 > w2 ? w1 : w2, u = u1;
+        else if (u1)
+            u = w1 >= w2, w = u ? w1 : w2;
+        else
+            u = w2 >= w1, w = u ? w2 : w1;
+        type.t = VT_INT | VT_BININT | VT_BININT_W(w)
+               | (u ? VT_UNSIGNED : 0);
     } else if (bt1 == VT_LLONG || bt2 == VT_LLONG) {
         /* cast to biggest op */
         type.t = VT_LLONG | VT_LONG;
@@ -3254,7 +3332,16 @@ redo:
 	    vswap();
 	}
 	goto redo;
-    } else if (!combine_types(&combtype, vtop - 1, vtop, op_class)) {
+    }
+#ifdef TCC_TARGET_TRIRV
+    if ((IS_BININT(t1) || IS_BININT(t2))
+        && bt1 != VT_PTR && bt2 != VT_PTR
+        && bt1 != VT_FUNC && bt2 != VT_FUNC) {
+        gen_binop(op);
+        return;
+    }
+#endif
+    if (!combine_types(&combtype, vtop - 1, vtop, op_class)) {
 op_err:
         tcc_error("invalid operand types for binary operation");
     } else if (bt1 == VT_PTR || bt2 == VT_PTR) {
@@ -3290,6 +3377,8 @@ op_err:
                 gen_cast_s(VT_INT);
 #endif
             type1 = vtop[-1].type;
+            if (tri_binary_int && IS_BININT(vtop->type.t))
+                binint_to_native_index();
             vpush_type_size(pointed_type(&vtop[-1].type), &align);
             vtop->type.t &= ~VT_UNSIGNED;
             gen_op('*');
@@ -3390,6 +3479,164 @@ op_err:
         gv(RC_TYPE(vtop->type.t));
 }
 
+#ifdef TCC_TARGET_TRIRV
+/* B1.1：_BinInt 运算降级为 __bin_* helper 调用。 */
+static void binint_canon_runtime(int n, int uns, int from_native);
+static uint64_t tri_canon64(uint64_t a, int n, int uns);
+static int tri_binint_fold(int op, int n, int uns, CType *rt);
+static void binint_to_native_index(void);
+
+static void gen_binop(int op)
+{
+    int t1 = vtop[-1].type.t, t2 = vtop[0].type.t;
+    int n, uns, nargs = 3, invert = 0, swap = 0, cmp;
+    const char *helper;
+    CType rt;
+
+    if (!IS_BININT(t1) && IS_BININT(t2)) {
+        /* 左原生、右 _BinInt。交换只对可交换运算合法；减法/除法/取模/
+           移位必须保持顺序（否则 0-1 变 1-0，-1 字面量被编成 1）。 */
+        int noncomm = (op == '-' || op == '/' || op == '%'
+                       || op == TOK_SHL || op == TOK_SHR || op == TOK_SAR);
+        if (noncomm) {
+            int n2 = BININT_WIDTH(t2), u2 = !!(t2 & VT_UNSIGNED);
+            CType lt = vtop[-1].type;
+            lt.ref = NULL;
+            lt.t = (lt.t & ~(VT_BTYPE|VT_UNSIGNED|VT_DEFSIGN))
+                 | VT_INT | VT_BININT | VT_BININT_W(n2)
+                 | (u2 ? VT_UNSIGNED : 0);
+            if ((vtop[-1].r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+                vtop[-1].r &= ~VT_BIGLIT;
+                vtop[-1].c.i = tri_canon64((uint64_t)vtop[-1].c.i, n2, u2);
+                vtop[-1].r = VT_CONST;
+            } else {
+                vswap();
+                binint_canon_runtime(n2, u2, 1);
+                vswap();
+            }
+            vtop[-1].type = lt;
+            t1 = vtop[-1].type.t;
+        } else {
+            vswap();
+            t1 = vtop[-1].type.t;
+            t2 = vtop[0].type.t;
+        }
+    } else if (!IS_BININT(t1)) {
+        vswap();
+        t1 = vtop[-1].type.t;
+        t2 = vtop[0].type.t;
+    }
+    if (!IS_BININT(t1))
+        tcc_error("_BinInt operation requires a _BinInt left operand");
+    n = BININT_WIDTH(t1);
+    uns = !!(t1 & VT_UNSIGNED);
+    rt = vtop[-1].type;
+    if (IS_BININT(t2) && op != TOK_SHL && op != TOK_SHR && op != TOK_SAR) {
+        int w2 = BININT_WIDTH(t2), u2 = !!(t2 & VT_UNSIGNED);
+        int u1 = uns, w1 = n;
+        if (u1 == u2)
+            n = w1 > w2 ? w1 : w2, uns = u1;
+        else if (u1)
+            uns = w1 >= w2, n = uns ? w1 : w2;
+        else
+            uns = w2 >= w1, n = uns ? w2 : w1;
+    }
+    /* 目标类型无关：操作数 raw 已是 64-bit 规范数值（有符号负值
+       符号扩展），helper 内部按 n 截断。 */
+    if (op != TOK_SHL && op != TOK_SHR && op != TOK_SAR) {
+        rt.ref = NULL;
+        rt.t = (rt.t & ~(VT_BTYPE|VT_UNSIGNED|VT_DEFSIGN))
+             | VT_INT | VT_BININT | VT_BININT_W(n) | (uns ? VT_UNSIGNED : 0);
+        if (!IS_BININT(t2)) {
+            /* 原生 int 常量（如 i-- 的 -1）按目标 n/uns 归一；
+               运行期原生值先转二补码再符号扩展。_BinChar/_TritInt
+               先按自身容器装载，再转。转换右侧会插入 helper 调用，
+               先把左侧 lvalue 落成寄存器值，避免地址被当值。 */
+            if (IS_BINCHAR(t2) || IS_TRITN(t2)) {
+                CType cv = rt;
+                if (vtop->r & VT_LVAL) {
+                    vswap();
+                    gv(RC_INT);
+                    vswap();
+                }
+                gen_cast(&cv);
+            } else if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+                vtop->r &= ~VT_BIGLIT;
+                vtop->c.i = tri_canon64((uint64_t)vtop->c.i, n, uns);
+                vtop->r = VT_CONST;
+            } else {
+                vswap();
+                gv(RC_INT);
+                vswap();
+                binint_canon_runtime(n, uns, 1);
+            }
+            vtop->type = rt;
+        }
+    }
+    cmp = TOK_ISCOND(op);
+    switch (op) {
+    case '+': helper = "__bin_add"; break;
+    case '-': helper = "__bin_sub"; break;
+    case '*': helper = "__bin_mul"; break;
+    case '/': helper = uns ? "__bin_udiv" : "__bin_sdiv"; break;
+    case '%': helper = uns ? "__bin_umod" : "__bin_smod"; break;
+    case '&': helper = "__bin_and"; break;
+    case '|': helper = "__bin_or";  break;
+    case '^': helper = "__bin_xor"; break;
+    case TOK_SHL: helper = "__bin_shl"; break;
+    case TOK_SHR: case TOK_SAR:
+        helper = uns ? "__bin_shr" : "__bin_sar";
+        break;
+    case TOK_EQ: case TOK_NE:
+        helper = "__bin_eq";
+        invert = (op == TOK_NE);
+        break;
+    case TOK_LT:
+        helper = uns ? "__bin_cmpu" : "__bin_cmps";
+        break;
+    case TOK_GT:
+        swap = 1;
+        helper = uns ? "__bin_cmpu" : "__bin_cmps";
+        break;
+    case TOK_LE:
+        swap = 1;
+        helper = uns ? "__bin_cmpu" : "__bin_cmps";
+        invert = 1;
+        break;
+    case TOK_GE:
+        helper = uns ? "__bin_cmpu" : "__bin_cmps";
+        invert = 1;
+        break;
+    default:
+        tcc_error("_BinInt: unsupported operator %s", get_tok_str(op, NULL));
+        return;
+    }
+    if (tri_binint_fold(op, n, uns, &rt))
+        return;
+    if (swap)
+        vswap();
+    vpushi(n);
+    vpush_helper_name(helper);
+    vrott(nargs + 1);
+    gfunc_call(nargs);
+    vpushi(0);
+    vtop->r = REG_IRET;
+    if (cmp) {
+        vtop->type.t = VT_INT;
+        vtop->type.ref = NULL;
+        if (invert) {
+            vpushi(1);
+            vswap();
+            gen_op('-');
+        }
+    } else {
+        if (!uns && n < 64)
+            binint_canon_runtime(n, uns, 0);
+        vtop->type = rt;
+    }
+}
+#endif
+
 #if defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_ARM
 #define gen_cvt_itof1 gen_cvt_itof
 #else
@@ -3458,7 +3705,7 @@ static void force_charshort_cast(void)
 
 static void gen_cast_s(int t)
 {
-    CType type;
+    CType type = {0};
     type.t = t;
     type.ref = NULL;
     gen_cast(&type);
@@ -3502,6 +3749,276 @@ static void bitint_narrow(void)
     in_narrow = 0;
 }
 
+#ifdef TCC_TARGET_TRIRV
+static tri_u128 tritn_pow3(int n)
+{
+    tri_u128 v = tri_u128_from_u64(1);
+    while (n-- > 0)
+        v = tri_u128_mul(v, TRI_U3);
+    return v;
+}
+
+static void binchar_cast(CType *type)
+{
+    if (IS_BINCHAR(vtop->type.t)) {
+        vtop->type = *type;
+        return;
+    }
+    if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+        vtop->r &= ~VT_BIGLIT;
+        vtop->c.i = (uint64_t)((uint64_t)vtop->c.i % 256);
+        vtop->type = *type;
+        return;
+    }
+    {
+        CType it = *type;
+        it.ref = NULL;
+        it.t = (it.t & ~(VT_BTYPE|VT_UNSIGNED|VT_DEFSIGN)) | VT_INT;
+        it.t &= ~(VT_BINCHAR | VT_BININT | (0x3fu << VT_STRUCT_SHIFT));
+        gen_cast(&it);
+        gen_binchar_narrow();
+        vtop->type = *type;
+    }
+}
+
+/* 编译期 canonical raw：低 n 位；有符号且 n<64 时符号扩展到 64。 */
+static uint64_t tri_canon64(uint64_t a, int n, int uns)
+{
+    uint64_t m, u;
+    if (n >= 64)
+        return a;
+    m = (uint64_t)1 << n;
+    u = a % m;
+    if (!uns && (u >> (n - 1)) & 1)
+        u |= ~(m - 1);
+    return u;
+}
+
+/* 两个常量都已知时按二进制 n/uns 折叠；使 typedef/enum/数组尺寸等
+ * 常量表达式可用于 _BinInt 运算。除数为 0 不折叠（交运行期/报错）。 */
+static int tri_binint_fold(int op, int n, int uns, CType *rt)
+{
+    SValue *v1 = vtop - 1, *v2 = vtop;
+    uint64_t a, b, mask, m, res;
+    int64_t sa, sb;
+    int k, cmp = TOK_ISCOND(op);
+
+    if ((v1->r & (VT_VALMASK|VT_LVAL|VT_SYM)) != VT_CONST
+        || (v2->r & (VT_VALMASK|VT_LVAL|VT_SYM)) != VT_CONST)
+        return 0;
+    if ((v1->r | v2->r) & VT_BIGLIT)
+        return 0;
+    mask = n >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << n) - 1;
+    m = mask + 1;
+    a = tri_canon64((uint64_t)v1->c.i, n, uns);
+    if (op == TOK_SHL || op == TOK_SHR || op == TOK_SAR) {
+        b = (uint64_t)v2->c.i;
+    } else {
+        b = tri_canon64((uint64_t)v2->c.i, n, uns);
+    }
+    if (n < 64) {
+        sa = (int64_t)(a << (64 - n)) >> (64 - n);
+        sb = (int64_t)(b << (64 - n)) >> (64 - n);
+    } else {
+        sa = (int64_t)a;
+        sb = (int64_t)b;
+    }
+    switch (op) {
+    case '+': res = a + b; break;
+    case '-': res = a - b; break;
+    case '*': res = a * b; break;
+    case '&': res = a & b; break;
+    case '|': res = a | b; break;
+    case '^': res = a ^ b; break;
+    case '/': case '%':
+        if (b == 0)
+            return 0;
+        if (uns)
+            res = op == '/' ? a / b : a % b;
+        else
+            res = op == '/' ? (uint64_t)(sa / sb) : (uint64_t)(sa % sb);
+        break;
+    case TOK_SHL:
+        k = (int)b;
+        res = (k >= n || k < 0) ? 0 : (a << k);
+        break;
+    case TOK_SHR:
+        k = (int)b;
+        res = (k >= n || k < 0) ? 0 : (a >> k);
+        break;
+    case TOK_SAR:
+        k = (int)b;
+        if (k < 0)
+            return 0;
+        res = k >= n ? (uint64_t)(sa < 0 ? -1 : 0) : (uint64_t)(sa >> k);
+        break;
+    case TOK_EQ: res = a == b; break;
+    case TOK_NE: res = a != b; break;
+    case TOK_LT: res = uns ? a < b : sa < sb; break;
+    case TOK_LE: res = uns ? a <= b : sa <= sb; break;
+    case TOK_GT: res = uns ? a > b : sa > sb; break;
+    case TOK_GE: res = uns ? a >= b : sa >= sb; break;
+    default: return 0;
+    }
+    if (!cmp)
+        res = tri_canon64(res & mask, n, uns);
+    v1->r = VT_CONST;
+    v1->c.i = (uint64_t)res;
+    if (cmp) {
+        v1->type.t = VT_INT;
+        v1->type.ref = NULL;
+    } else {
+        v1->type = *rt;
+    }
+    vtop--;
+    return 1;
+}
+
+/* 对 vtop[0] 调 __bin_canon(val,n,uns) 或 __bin_from_native(val,n)。 */
+static void binint_canon_runtime(int n, int uns, int from_native)
+{
+    vpushi(n);
+    if (from_native) {
+        vpush_helper_name("__bin_from_native");
+        vrott(3);
+        gfunc_call(2);
+        vpushi(0);
+        vtop->r = REG_IRET;
+        if (!uns && n < 64)
+            binint_canon_runtime(n, uns, 0);
+        return;
+    }
+    vpushi(uns);
+    vpush_helper_name("__bin_canon");
+    vrott(4);
+    gfunc_call(3);
+    vpushi(0);
+    vtop->r = REG_IRET;
+}
+
+/* 指针索引：_BinInt 规范 raw 先转原生有符号 45-trit，否则负数在
+   strip 宽度位后会被当巨大正数。 */
+static void binint_to_native_index(void)
+{
+    int n = BININT_WIDTH(vtop->type.t);
+    vpushi(n);
+    vpush_helper_name("__bin_to_native");
+    vrott(3);
+    gfunc_call(2);
+    vpushi(0);
+    vtop->r = REG_IRET;
+    vtop->type.t = VT_LLONG;
+    vtop->type.ref = NULL;
+}
+
+static void binint_cast(CType *type)
+{
+    int n = BININT_WIDTH(type->t), uns = !!(type->t & VT_UNSIGNED);
+    if (IS_BININT(vtop->type.t) && BININT_WIDTH(vtop->type.t) == n
+        && !!(vtop->type.t & VT_UNSIGNED) == uns) {
+        if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+            vtop->r = VT_CONST;
+            vtop->c.i = tri_canon64((uint64_t)vtop->c.i, n, uns);
+        }
+        vtop->type = *type;
+        return;
+    }
+    if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST
+        && is_float(vtop->type.t & VT_BTYPE)) {
+        /* 浮点常量→_BinInt：必须按数值转，不能把 c.ld 的位模式当整数
+           规范化（旧实现 (long long)61.0L 编译期折叠成 0）。 */
+        int sbt = vtop->type.t & VT_BTYPE;
+        long long iv = sbt == VT_FLOAT ? (long long)vtop->c.f
+                     : sbt == VT_DOUBLE ? (long long)vtop->c.d
+                     : (long long)vtop->c.ld;
+        vtop->r &= ~VT_BIGLIT;
+        vtop->c.i = tri_canon64((uint64_t)iv, n, uns);
+        vtop->r = VT_CONST;
+        vtop->type = *type;
+        return;
+    }
+    if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+        vtop->r &= ~VT_BIGLIT;
+        vtop->c.i = tri_canon64((uint64_t)vtop->c.i, n, uns);
+        vtop->r = VT_CONST;
+        vtop->type = *type;
+        return;
+    }
+    if (is_float(vtop->type.t & VT_BTYPE)) {
+        /* 浮点→_BinInt：先走真实 ftoi 到原生 long long，再二补码归一。
+           直接调 __bin_from_native 会按整数传浮点位模式。 */
+        CType it = {0};
+        it.t = VT_LLONG;
+        it.ref = NULL;
+        gen_cast(&it);
+    }
+    binint_canon_runtime(n, uns, !IS_BININT(vtop->type.t));
+    vtop->type = *type;
+}
+
+/* P5：cast/赋值到 _TritInt(N)。常量在编译期归一；运行期走
+ * gen_tritn_narrow（mod 3^N + N-trit 符号）。 */
+static void tritn_cast(CType *type)
+{
+    int n = TRITN_WIDTH(type->t), uns = !!(type->t & VT_UNSIGNED);
+    tri_u128 mod, halfn;
+    if (IS_TRITN(vtop->type.t) && TRITN_WIDTH(vtop->type.t) == n
+        && !!(vtop->type.t & VT_UNSIGNED) == uns) {
+        vtop->type = *type;
+        return;
+    }
+    if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+        tri_u128 raw = tri_u128_make(0, 0);
+        tri_i128 sv, r;
+        mod = tritn_pow3(n);
+        halfn = tri_u128_udiv(tri_u128_sub(mod, tri_u128_from_u64(1)),
+                              tri_u128_from_u64(2));
+        if (vtop->r & VT_BIGLIT) {
+            raw = tri_biglit_get((int)vtop->c.i);
+            if (!(vtop->type.t & VT_UNSIGNED)
+                && tri_u128_cmpu(raw,
+                       tri_u128_udiv(
+                           tri_u128_sub(TRI_WORD_MOD, tri_u128_from_u64(1)),
+                           tri_u128_from_u64(2))) > 0)
+                sv = tri_u128_sub(raw, TRI_WORD_MOD);
+            else
+                sv = raw;
+        } else if (vtop->type.t & VT_UNSIGNED) {
+            sv = tri_u128_from_u64((uint64_t)vtop->c.i);
+        } else {
+            sv = tri_u128_from_i64((int64_t)vtop->c.i);
+        }
+        r = tri_u128_smod(sv, mod);
+        if (tri_u128_cmps(r, tri_u128_make(0, 0)) < 0)
+            r = tri_u128_add(r, mod);
+        if (!uns && tri_u128_cmps(r, halfn) > 0)
+            r = tri_u128_sub(r, mod);
+        vtop->r &= ~VT_BIGLIT;
+        if (tri_u128_cmps(r, tri_u128_from_i64(INT64_MIN)) >= 0
+            && tri_u128_cmps(r, tri_u128_from_i64(INT64_MAX)) <= 0) {
+            vtop->c.i = tri_u128_to_u64(r);
+        } else {
+            tri_u128 rr = tri_u128_cmps(r, tri_u128_make(0, 0)) < 0
+                ? tri_u128_add(TRI_WORD_MOD, r) : r;
+            int idx = tri_biglit_add(rr);
+            vtop->r |= VT_BIGLIT;
+            vtop->c.i = (uint64_t)idx;
+        }
+        vtop->type = *type;
+        return;
+    }
+    {
+        CType it = *type;
+        it.ref = NULL;
+        it.t = (it.t & ~(VT_BTYPE|VT_UNSIGNED|VT_DEFSIGN)) | VT_INT;
+        it.t &= ~(VT_TRITN | (0x3fu << VT_STRUCT_SHIFT));
+        gen_cast(&it);
+        gen_tritn_narrow(n, uns);
+        vtop->type = *type;
+    }
+}
+#endif
+
 static void gen_cast(CType *type)
 {
     int sbt, dbt, sf, df, c;
@@ -3519,13 +4036,36 @@ static void gen_cast(CType *type)
         tcc_error("cast to incomplete type");
 
 #ifdef TCC_TARGET_TRIRV
+    if (IS_BINCHAR(vtop->type.t) && !IS_BINCHAR(type->t)) {
+        /* 先按 _BinChar 的 2-tryte 容器装载，再按 int 使用；
+           否则 gv 会按目标 int 的 9-tryte 尺寸整字读。 */
+        gv(RC_INT);
+        vtop->type.t = VT_INT | VT_UNSIGNED;
+        vtop->type.ref = NULL;
+    }
+    if (IS_BINCHAR(type->t)) {
+        binchar_cast(type);
+        return;
+    }
+    if (IS_BININT(type->t)) {
+        binint_cast(type);
+        return;
+    }
+    if (IS_TRITN(type->t)) {
+        tritn_cast(type);
+        return;
+    }
+#endif
+
+#ifdef TCC_TARGET_TRIRV
     if ((vtop->r & VT_BIGLIT) && (vtop->r & VT_VALMASK) == VT_CONST) {
         int bbt = type->t & VT_BTYPE;
-        unsigned __int128 w;
+        tri_u128 w;
         if (bbt == VT_BYTE || bbt == VT_BOOL) {
             w = tri_biglit_get((int)vtop->c.i);
             {
-                unsigned raw = (unsigned)(w % 243);
+                unsigned raw = (unsigned)tri_u128_to_u64(
+                    tri_u128_umod(w, tri_u128_from_u64(243)));
                 if (!(type->t & VT_UNSIGNED) && raw > 121)
                     raw -= 243;
                 vtop->r &= ~VT_BIGLIT;
@@ -3555,7 +4095,8 @@ again:
     /* TriRV：__tint2 与 int 同 BTYPE 槽（掩码后相等）但容器宽不同（4 vs 9
        tryte）——修饰位有差异时必须进转换体，否则左值被静默重打类型后按
        新容器宽读内存（(int)arr[1] 实证读 9 tryte 越槽界）。 */
-    if (sbt != dbt || ((vtop->type.t ^ type->t) & VT_TINT2)) {
+    if (sbt != dbt || (((vtop->type.t ^ type->t) & VT_TINT2)
+                       && !IS_TRITN(vtop->type.t) && !IS_TRITN(type->t))) {
         sf = is_float(sbt);
         df = is_float(dbt);
         dbt_bt = dbt & VT_BTYPE;
@@ -3691,6 +4232,21 @@ error:
             goto done;
         }
 
+        if (df && IS_BININT(vtop->type.t)) {
+            /* _BinInt → float：
+               - 无符号：raw 0..2^n-1 < 3^45，重标 VT_LLONG 后 FCVT.F 直接读值；
+               - 有符号：canonical raw 是 64-bit 二补码（-1 = 2^64-1），
+                 必须先 __bin_to_native 转原生 45-trit 有符号值，否则
+                 FCVT.F 把 2^64-1 当 +1.8e19。tri_tf45_raw 的
+                 `(long double)e`（e 为负指数）曾因此把 powl(3,e) 推成
+                 溢出，0.5/0.1/1e-300 常量全部 e-underflow。 */
+            if (!(vtop->type.t & VT_UNSIGNED)) {
+                binint_to_native_index();
+            } else {
+                vtop->type.t = VT_LLONG | VT_UNSIGNED;
+                vtop->type.ref = NULL;
+            }
+        }
         if (sf || df) {
             if (sf && df) {
                 /* convert from fp to fp */
@@ -3722,7 +4278,8 @@ error:
              tint2→int   ：物化（LW4 装载已 sx20，寄存器即正确 int 值）→ 无操作；
              int→tint2   ：物化后 mod 3^20 窄化 + 20-trit 半阈值符号扩展；
              tint2↔tint2 / 无 tint2：原路径。 */
-        if ((type->t & VT_TINT2) || (vtop->type.t & VT_TINT2)) {
+        if (((type->t & VT_TINT2) || (vtop->type.t & VT_TINT2))
+            && !IS_TRITN(type->t) && !IS_TRITN(vtop->type.t)) {
             if (!(vtop->type.t & VT_TINT2) && (type->t & VT_TINT2)) {
                 gv(RC_INT);
                 gen_cvt_tri_narrow20();
@@ -3829,7 +4386,8 @@ error:
         }
         /* __tint2（VT_INT|VT_TINT2）：寄存器值窄化 mod 3^20 + 20-trit 半阈值
            符号扩展（2026-11-23 C2 方案 A）。须在下方 LLONG→INT 无操作分支之前截走。 */
-        if (dbt_bt == VT_INT && (dbt & VT_TINT2)) {
+        if (dbt_bt == VT_INT && (dbt & VT_TINT2)
+            && !IS_TRITN(dbt) && !IS_TRITN(sbt)) {
             gen_cvt_tri_narrow20();
             goto done;
         }
@@ -3871,6 +4429,19 @@ ST_FUNC int type_size(CType *type, int *a)
     Sym *s;
     int bt;
 
+    if (IS_BINCHAR(type->t)) {
+        *a = 1;
+        return 2;
+    }
+    if (IS_BININT(type->t)) {
+        *a = 9;
+        return 9;
+    }
+    if (IS_TRITN(type->t)) {
+        /* P5：存储统一 9 tryte；值域由 N 在 cast/赋值时窄化。 */
+        *a = 9;
+        return 9;
+    }
     bt = type->t & VT_BTYPE;
     if (bt == VT_STRUCT) {
         /* struct/union */
@@ -3981,6 +4552,7 @@ ST_FUNC void mk_pointer(CType *type)
     s = sym_push(SYM_FIELD, type, 0, -1);
     type->t = VT_PTR | (type->t & VT_STORAGE);
     type->ref = s;
+    /* 指针 t 赋值已丢弃 tint/宽度位；pointee 的 N 在 s->type */
 }
 
 /* return true if type1 and type2 are exactly the same (including
@@ -4807,7 +5379,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
         size = type_size(&f->type, &align);
         a = f->a.aligned ? 1 << (f->a.aligned - 1) : 0;
         packed = 0;
-        if (f->type.t & VT_TINT2)
+        if ((f->type.t & VT_TINT2) && !IS_TRITN(f->type.t))
             has_t2 = 1;
 
         /* An alignas specifier may only increase the alignment (C23 6.7.5);
@@ -4852,7 +5424,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
 #ifdef TCC_TARGET_TRIRV
 	    /* __tint2（2026-11-23 C2 方案 A）：新档 4-tryte 按自身 4-对齐布局
 	       （无历史结构体包袱）；其余成员仍一律 9-对齐（ABI §6）。 */
-	    if (f->type.t & VT_TINT2)
+	    if ((f->type.t & VT_TINT2) && !IS_TRITN(f->type.t))
 	      c = TRI_ALIGN_UP(c, align);
 	    else
 	      c = TRI_ALIGN_UP(c, 9);            /* ABI §6：成员起始一律 9-对齐 */
@@ -4988,7 +5560,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
     /* check whether we can access bitfields by their type */
     for (f = type->ref->next; f; f = f->next) {
         int s, px, cx, c0;
-        CType t;
+        CType t = {0};
 
         if (0 == (f->type.t & VT_BITFIELD))
             continue;
@@ -5133,7 +5705,11 @@ do_decl:
         ps = &s->next;
         if (u == VT_ENUM) {
             long long ll = 0, pl = 0, nl = 0;
-	    CType t;
+#ifdef TCC_TARGET_TRIRV
+            int anybig = 0, anyneg = 0, curbig = 0, curuns = 0, curidx = -1;
+            tri_u128 curq = tri_u128_make(0, 0);
+#endif
+	    CType t = {0};
             t.ref = s;
             s->sym_scope = local_scope; /* anonymous symbol won't have set */
             /* enum symbols have static storage */
@@ -5147,21 +5723,92 @@ do_decl:
                 next();
                 if (tok == '=') {
                     next();
+#ifdef TCC_TARGET_TRIRV
+                    {
+                    int eneg = 0;
+                    if (tok == '-') { next(); eneg = 1; }
+                    expr_const1();
+                    if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM|VT_NONCONST))
+                        != VT_CONST)
+                        expect("constant expression");
+                    if (vtop->r & VT_BIGLIT) {
+                        curq = tri_biglit_get((int)vtop->c.i);
+                        if (eneg && !tri_u128_is_zero(curq))
+                            curq = tri_u128_sub(TRI_WORD_MOD, curq);
+                        curidx = tri_biglit_add(curq);
+                        curbig = 1;
+                        curuns = !eneg && !!(vtop->type.t & VT_UNSIGNED);
+                        anybig = 1;
+                        anyneg |= eneg;
+                        ll = tri_u128_to_i64(curq);
+                    } else {
+                        uint64_t uv = vtop->c.i;
+                        if (eneg) {
+                            ll = -(int64_t)uv;
+                            anyneg = 1;
+                            curbig = 0;
+                            curidx = -1;
+                            curuns = 0;
+                        } else if (uv > (uint64_t)INT64_MAX) {
+                            /* 2^63..2^64-1：long long 装不下，提升 BIGLIT */
+                            curq = tri_u128_from_u64(uv);
+                            curidx = tri_biglit_add(curq);
+                            curbig = 1;
+                            curuns = 1;
+                            anybig = 1;
+                            ll = (int64_t)uv;
+                        } else {
+                            ll = (int64_t)uv;
+                            curbig = 0;
+                            curidx = -1;
+                            curuns = 0;
+                        }
+                    }
+                    vpop();
+                    }
+#else
 		    ll = expr_const64();
+#endif
                 }
-                if (bt && !in_range(ll, t.t))
+                if (bt
+#ifdef TCC_TARGET_TRIRV
+                    && !curbig
+#endif
+                    && !in_range(ll, t.t))
 		    tcc_error("enumerator '%s' out of range of its type",
 			get_tok_str(v, NULL));
                 ss = sym_push(v, &t, VT_CONST, 0);
                 ss->enum_val = ll;
+                ss->enum_big = curbig ? curidx : -1;
+                ss->enum_big_uns = curbig ? curuns : 0;
                 *ps = ss, ps = &ss->next;
+#ifdef TCC_TARGET_TRIRV
+                if (!curbig) {
+#endif
                 if (ll < nl)
                     nl = ll;
                 if (ll > pl)
                     pl = ll;
+#ifdef TCC_TARGET_TRIRV
+                }
+#endif
                 if (tok != ',')
                     break;
                 next();
+#ifdef TCC_TARGET_TRIRV
+                if (curbig) {
+                    curq = tri_u128_add(curq, tri_u128_from_u64(1));
+                    if (tri_u128_cmpu(curq, TRI_WORD_MOD) >= 0)
+                        tcc_error("enum value exceeds 45-trit word");
+                    curidx = tri_biglit_add(curq);
+                    anybig = 1;
+                } else if (ll == LLONG_MAX) {
+                    curq = tri_u128_from_u64(0x8000000000000000ULL);
+                    curidx = tri_biglit_add(curq);
+                    curbig = 1;
+                    anybig = 1;
+                } else
+#endif
                 ll++;
                 /* NOTE: we accept a trailing comma */
                 if (tok == '}')
@@ -5176,6 +5823,16 @@ do_decl:
             }
 
             /* set integral type of the enum */
+#ifdef TCC_TARGET_TRIRV
+            if (anybig) {
+                /* 45-trit 域：大值统一 VT_INT（9 tryte）；无负小值时取无符号，
+                   避免 3^45-1 被当作负数。 */
+                t.t = VT_INT;
+                if (nl >= 0 && !anyneg)
+                    t.t |= VT_UNSIGNED;
+            } else
+#endif
+            {
             t.t = VT_INT;
             if (nl >= 0) {
                 if (pl != (unsigned)pl)
@@ -5183,9 +5840,17 @@ do_decl:
                 t.t |= VT_UNSIGNED;
             } else if (pl != (int)pl || nl != (int)nl)
                 t.t = (LONG_SIZE==8 ? VT_LLONG|VT_LONG : VT_LLONG);
+            }
 
             /* set type for enum members */
             for (ss = s->next; ss; ss = ss->next) {
+                if (ss->enum_big >= 0) {
+                    ss->type.t = (ss->type.t & ~(VT_BTYPE|VT_UNSIGNED))
+                        | VT_INT;
+                    if (t.t & VT_UNSIGNED)
+                        ss->type.t |= VT_UNSIGNED;
+                    continue;
+                }
                 ll = ss->enum_val;
                 if (ll == (int)ll) /* default is int if it fits */
                     continue;
@@ -5358,9 +6023,23 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
 {
     int t, u, bt, st, type_found, typespec_found, g, n, auto_seen;
     Sym *s;
-    CType type1;
+    CType type1 = {0};
 
     memset(ad, 0, sizeof(AttributeDef));
+    if (!tri_binary_int_init) {
+        const char *e = getenv("TRV_BINARY_INT");
+#ifdef __TRIRV_BINARY__
+        /* guest tri-tcc 的内建默认：二进制整数方言（用户可用
+           __TRIRV_NO_BINARY_INT__ 逐 TU opt-out）。 */
+        tri_binary_int = e ? (*e && *e != '0') : 1;
+#else
+        tri_binary_int = e && *e && *e != '0';
+#endif
+        tri_binary_int_init = 1;
+    }
+    if (tri_binary_int
+        && define_find(tok_alloc_const("__TRIRV_NO_BINARY_INT__")))
+        tri_binary_int = 0;
     type_found = 0;
     typespec_found = 0;
     auto_seen = 0;
@@ -5377,7 +6056,7 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
 
             /* basic types */
         case TOK_CHAR:
-            u = VT_BYTE;
+            u = tri_binary_char ? (VT_INT | VT_BINCHAR) : VT_BYTE;
         basic_type:
             next();
         basic_type1:
@@ -5388,7 +6067,8 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             } else {
                 if (bt != -1 || (st != -1 && u != VT_INT))
                     goto tmbt;
-                if ((t & VT_DEFSIGN) && (u == VT_VOID || u > VT_LLONG))
+                if ((t & VT_DEFSIGN)
+                    && (u == VT_VOID || (u & ~VT_BINCHAR) > VT_LLONG))
                     goto tmbt;
                 bt = u;
             }
@@ -5408,6 +6088,11 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             goto basic_type;
         case TOK_TINT2:
             u = VT_INT | VT_TINT2; /* __tint2：4-tryte/20-trit 档（C2 方案 A） */
+            goto basic_type;
+        case TOK_TRYTE:
+            /* 原始 5-trit tryte 字节（0..242），用于 guest 运行库的
+               byte 级 mem*；不走 binary-char 映射。 */
+            u = VT_BYTE | VT_UNSIGNED;
             goto basic_type;
         case TOK_TBOOL:
             /* __tbool：1-tryte Kleene 布尔（C2-c）——复用 VT_TINT 门语义，值域
@@ -5513,6 +6198,65 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             typespec_found = 1;
             break;
         }
+        case TOK_TRITINT:
+        {
+            /* P5 v2：_TritInt(N)，N∈[1,45]。值域 mod 3^N（有符号时
+             * N-trit 半阈值），存储统一 9 tryte；赋值/显式 cast 窄化。
+             * 字段打包到 ceil(N/5) 需新窄容器，暂不做。 */
+            int n;
+            next();
+            skip('(');
+            expr_const1();
+            if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM|VT_NONCONST))
+                != VT_CONST)
+                tcc_error("_TritInt width is not an integer constant");
+            n = (int)vtop->c.i;
+            vpop();
+            skip(')');
+            if (n < 1 || n > 45)
+                tcc_error("_TritInt(%d): width must be in [1,45]", n);
+            if (bt != -1 || st != -1)
+                tcc_error("too many basic types");
+            u = VT_INT;
+            bt = u;
+            t = (t & ~(VT_BTYPE|VT_LONG)) | u
+                | VT_TRITN | VT_TRITN_W(n);
+            typespec_found = 1;
+            break;
+        }
+        case TOK_BININT:
+        {
+            /* B1.1：_BinInt(N)，N∈{8,16,32,64}。值按二进制 raw
+             * 存在 45-trit 字里；运算降级到 __bin_* 运行时。 */
+            int n;
+            next();
+            skip('(');
+            expr_const1();
+            if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM|VT_NONCONST))
+                != VT_CONST)
+                tcc_error("_BinInt width is not an integer constant");
+            n = (int)vtop->c.i;
+            vpop();
+            skip(')');
+            if (n != 8 && n != 16 && n != 32 && n != 64)
+                tcc_error("_BinInt(%d): width must be 8, 16, 32 or 64", n);
+            if (bt != -1 || st != -1)
+                tcc_error("too many basic types");
+            u = VT_INT;
+            bt = u;
+            t = (t & ~(VT_BTYPE|VT_LONG)) | u | VT_BININT | VT_BININT_W(n);
+            typespec_found = 1;
+            break;
+        }
+        case TOK_BINCHAR:
+            next();
+            if (bt != -1 || st != -1)
+                tcc_error("too many basic types");
+            u = VT_INT;
+            bt = u;
+            t = (t & ~(VT_BTYPE|VT_LONG)) | u | VT_UNSIGNED | VT_BINCHAR;
+            typespec_found = 1;
+            break;
         case TOK_COMPLEX:
             tcc_error("_Complex is not yet supported");
         case TOK_FLOAT:
@@ -5732,6 +6476,22 @@ the_end:
     if (bt == VT_LDOUBLE)
         t = (t & ~(VT_BTYPE|VT_LONG)) | (VT_DOUBLE|VT_LONG);
 #endif
+#ifdef TCC_TARGET_TRIRV
+    if (tri_binary_char && (t & VT_BINCHAR) && !(t & VT_DEFSIGN))
+        t |= VT_UNSIGNED;              /* plain char 默认无符号（同 char_type） */
+    if (tri_binary_int && !(t & (VT_BININT|VT_TRITN|VT_BINCHAR))
+        && !IS_ENUM(t)) {
+        int bt2 = t & VT_BTYPE;
+        if (bt2 == VT_LLONG)
+            t = (t & ~(VT_BTYPE|VT_LONG))
+                | VT_INT | VT_BININT | VT_BININT_W(64);
+        else if (bt2 == VT_INT)
+            t = (t & ~VT_LONG) | VT_BININT | VT_BININT_W(32);
+        else if (bt2 == VT_SHORT)
+            ; /* short 保持原生 2-tryte：TCC 内部 r/r2 等短字段；
+                 标量 16-bit 二进制语义用 _BinInt(16) 显式类型。 */
+    }
+#endif
     type->t = t;
     check_restrict_type(type);
     return type_found;
@@ -5782,7 +6542,7 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
     int n, l, t1, arg_size, align;
     Sym **plast, *s, *first, **ps, *sr;
     AttributeDef ad1;
-    CType pt;
+    CType pt = {0};
     TokenString *vla_array_tok = NULL;
     int *vla_array_str = NULL;
 
@@ -5873,6 +6633,7 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
         s->next = first;
         type->t = VT_FUNC;
         type->ref = s;
+        /* 函数类型 t 已丢弃 tint/宽度位；返回类型在 sr->type */
         /* unlink parameter symbols from the token table, keep on stack */
         sym_pop(ps, sr, 1);
         --local_scope;
@@ -5996,6 +6757,7 @@ check:
         s = sym_push(SYM_FIELD, type, 0, n);
         type->t = (t1 ? VT_VLA : VT_ARRAY) | VT_PTR;
         type->ref = s;
+        /* 数组类型 t 已丢弃 tint/宽度位；元素类型在 s->type */
         type->t |= array_qualifiers;
 
         if (vla_array_str) {
@@ -6120,7 +6882,7 @@ ST_FUNC void indir(void)
 static void gfunc_param_typed(Sym *func, Sym *arg)
 {
     int func_type;
-    CType type;
+    CType type = {0};
 
     func_type = func->f.func_type;
     if (func_type == FUNC_OLD ||
@@ -6184,7 +6946,7 @@ static void parse_type(CType *type)
 static void parse_builtin_params(int nc, const char *args)
 {
     char c, sep = '(';
-    CType type;
+    CType type = {0};
     if (nc)
         nocode_wanted++;
     next();
@@ -6449,7 +7211,7 @@ static int bitb_fold(int kind, unsigned long long v, int bits)
 ST_FUNC void unary(void)
 {
     int n, t, align, size, r;
-    CType type;
+    CType type = {0};
     Sym *s;
     AttributeDef ad;
 
@@ -6478,7 +7240,19 @@ ST_FUNC void unary(void)
     case TOK_CCHAR:
 	t = VT_INT;
  push_tokc:
+#ifdef TCC_TARGET_TRIRV
 	type.t = t;
+	if (tri_binary_int && !pp_expr
+	    && !(t & (VT_BININT|VT_TRITN|VT_BINCHAR))) {
+	    if ((t & VT_BTYPE) == VT_LLONG)
+		type.t = (t & ~(VT_BTYPE|VT_LONG))
+		    | VT_INT | VT_BININT | VT_BININT_W(64);
+	    else if ((t & VT_BTYPE) == VT_INT)
+		type.t = (t & ~VT_LONG) | VT_BININT | VT_BININT_W(32);
+	}
+#else
+	type.t = t;
+#endif
 	vsetc(&type, VT_CONST, &tokc);
         next();
         break;
@@ -6498,7 +7272,7 @@ ST_FUNC void unary(void)
            Sym, which is what made an earlier attempt at a bare VT_PTR crash. */
         vpushi(0);
         {
-            CType np;
+            CType np = {0};
             np.ref = NULL;
             np.t = 0;
             mk_pointer(&np);
@@ -6552,7 +7326,7 @@ ST_FUNC void unary(void)
            so that it works in a constant expression, and anything else turns
            into a call with the value already on the stack. */
         int t0 = tok, kind, bits, helper = tok, folded = -1;
-        CType at;
+        CType at = {0};
 
         if (t0 >= TOK_builtin_popcount && t0 <= TOK_builtin_popcountll)
             kind = BITB_POPCOUNT;
@@ -6594,7 +7368,7 @@ ST_FUNC void unary(void)
             vpop();
             vpushi(folded);
         } else {
-            CType rt;
+            CType rt = {0};
             vpush_helper_func(helper);
             vrott(2);
             gfunc_call(1);
@@ -6765,6 +7539,18 @@ ST_FUNC void unary(void)
         next();
         unary();
 #ifdef TCC_TARGET_TRIRV
+        if (IS_BININT(vtop->type.t)) {
+            CType rt = vtop->type;
+            int n = BININT_WIDTH(rt.t);
+            vpushi(n);
+            vpush_helper_name("__bin_not");
+            vrott(3);
+            gfunc_call(2);
+            vpushi(0);
+            vtop->r = REG_IRET;
+            vtop->type = rt;
+            break;
+        }
         /* 三值本征（2026-11-22 方言拍板）：一元非 = TNOT 直发（0<->2、1->1，
            ~0 = -1），覆盖全部整型（int/long long/short/char 及 __tint）。
            TNOT ≡ -1-x（全字精确），常量直接折叠；方案 A 的 vpushi(-1)^x
@@ -6830,7 +7616,7 @@ ST_FUNC void unary(void)
            (each backend would otherwise need its own instruction). */
         int size = tok == TOK_builtin_bswap16 ? 2
                  : tok == TOK_builtin_bswap32 ? 4 : 8;
-        CType bt;
+        CType bt = {0};
         int i;
         parse_builtin_params(0, "e");
         bt.t = size == 2 ? (VT_SHORT | VT_UNSIGNED)
@@ -6997,7 +7783,7 @@ ST_FUNC void unary(void)
                        || tok == TOK_builtin_sub_overflow_p
                    ? TOK___tcc_sub_overflow : TOK___tcc_mul_overflow;
         int wt, st, sa, sb, meta;
-        CType ct;
+        CType ct = {0};
 
         next();
         skip('(');
@@ -7314,7 +8100,7 @@ ST_FUNC void unary(void)
 
     case TOK_GENERIC:
     {
-	CType controlling_type;
+	CType controlling_type = {0};
 	int has_default = 0;
 	int has_match = 0;
 	int learn = 0;
@@ -7435,6 +8221,14 @@ special_math_val:
             }
 #endif
         } else if (r == VT_CONST && IS_ENUM_VAL(s->type.t)) {
+#ifdef TCC_TARGET_TRIRV
+            if (s->enum_big >= 0) {
+                vtop->r |= VT_BIGLIT;
+                vtop->c.i = (uint64_t)s->enum_big;
+                if (s->enum_big_uns)
+                    vtop->type.t |= VT_UNSIGNED;
+            } else
+#endif
             vtop->c.i = s->enum_val;
         }
         break;
@@ -7457,7 +8251,7 @@ special_math_val:
 	    s = find_field(&vtop->type, tok, &cumofs);
             /* add field offset to pointer */
             gaddrof();
-            vtop->type = char_pointer_type; /* change type to 'char *' */
+            vtop->type = byte_pointer_type; /* 1-tryte 指针：偏移不缩放 */
             vpushi(cumofs);
             gen_op('+');
             /* change type to field type, and set to lvalue */
@@ -7918,7 +8712,7 @@ static void expr_cond(void)
 {
     int tt, u, r1, r2, rc, t1, t2, islv, c, g;
     SValue sv;
-    CType type;
+    CType type = {0};
 
     expr_lor();
     if (tok == '?') {
@@ -8211,6 +9005,110 @@ static void check_func_return(void)
 /* ------------------------------------------------------------------------- */
 /* switch/case */
 
+#ifdef TCC_TARGET_TRIRV
+/* P2a：case 值统一到 45-trit raw 域。小常量走 value64 后规范成
+ * raw（负值 = 3^45+v）；BIGLIT 直接取侧表 raw。比较按 switch 类型
+ * 做 45-trit 有/无符号解释，range 合并用模 3^45 的 next。 */
+static tri_u128 tri_case_raw_from_u64(uint64_t v, int t)
+{
+    if (!(t & VT_UNSIGNED) && (int64_t)v < 0)
+        return tri_u128_add(TRI_WORD_MOD,
+                            tri_u128_from_i64((int64_t)v));
+    return tri_u128_from_u64(v);
+}
+
+static tri_u128 tri_case_expr(int t, int *bigp, int64_t *v64p)
+{
+    tri_u128 q;
+    expr_const1();
+    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM | VT_NONCONST)) != VT_CONST)
+        expect("constant expression");
+    *bigp = (vtop->r & VT_BIGLIT) != 0;
+    if (*bigp) {
+        q = tri_biglit_get((int)vtop->c.i);
+        *v64p = tri_u128_to_i64(q);     /* big 路径只用于 q；v 不参与 */
+    } else {
+        uint64_t v = value64(vtop->c.i, t);
+        q = tri_case_raw_from_u64(v, t);
+        *v64p = (int64_t)v;             /* 保留旧 64-bit 语义给 vpush64 */
+    }
+    vpop();
+    return q;
+}
+
+static void tri_vpush_case_raw(tri_u128 q, int t)
+{
+    CType ty = {0};
+    CValue c;
+    ty.ref = NULL;
+    ty.t = t;
+    c.i = tri_biglit_add(q);
+    vsetc(&ty, VT_CONST | VT_BIGLIT, &c);
+}
+
+static tri_i128 tri_case_signed(tri_u128 q)
+{
+    return tri_u128_cmpu(q, TRI_HALF_X) > 0
+         ? tri_u128_sub(q, TRI_WORD_MOD) : q;
+}
+
+static int tri_case_cmpq(tri_u128 a, tri_u128 b)
+{
+    if (cur_switch->sv.type.t & VT_UNSIGNED)
+        return tri_u128_cmpu(a, b);
+    return tri_u128_cmps(tri_case_signed(a), tri_case_signed(b));
+}
+
+static tri_u128 tri_case_next(tri_u128 q)
+{
+    tri_u128 n = tri_u128_add(q, tri_u128_from_u64(1));
+    return tri_u128_eq(n, TRI_WORD_MOD) ? tri_u128_make(0, 0) : n;
+}
+
+static int case_cmp_qs(const void *pa, const void *pb)
+{
+    return tri_case_cmpq((*(struct case_t**)pa)->q1,
+                         (*(struct case_t**)pb)->q1);
+}
+
+static void case_sort(struct switch_t *sw)
+{
+    struct case_t **p;
+    if (sw->n < 2)
+        return;
+    /* 插入排序：guest 运行时 qsort 在 binary_c profile 下不稳定，
+       且 case 数量小。 */
+    {
+        int i, j;
+        for (i = 1; i < sw->n; i++) {
+            struct case_t *tmp = sw->p[i];
+            j = i;
+            while (j > 0 && tri_case_cmpq(sw->p[j - 1]->q1, tmp->q1) > 0) {
+                sw->p[j] = sw->p[j - 1];
+                j--;
+            }
+            sw->p[j] = tmp;
+        }
+    }
+    p = sw->p;
+    while (p < sw->p + sw->n - 1) {
+        if (tri_case_cmpq(p[0]->q2, p[1]->q1) >= 0) {
+            int l1 = p[0]->line, l2 = p[1]->line;
+            /* using special format "%i:..." to show specific line */
+            tcc_error("%i:duplicate case value", l1 > l2 ? l1 : l2);
+        } else if (tri_u128_eq(tri_case_next(p[0]->q2), p[1]->q1) &&
+                   p[0]->ind == p[1]->ind) {
+            /* treat "case 1: case 2: case 3:" like "case 1 ... 3:" */
+            p[1]->q1 = p[0]->q1;
+            p[1]->b1 = p[0]->b1;
+            p[1]->v1 = p[0]->v1;
+            tcc_free(p[0]);
+            memmove(p, p + 1, (--sw->n - (p - sw->p)) * sizeof *p);
+        } else
+            ++p;
+    }
+}
+#else
 static int case_cmp(uint64_t a, uint64_t b)
 {
     if (cur_switch->sv.type.t & VT_UNSIGNED)
@@ -8237,7 +9135,7 @@ static void case_sort(struct switch_t *sw)
             /* using special format "%i:..." to show specific line */
             tcc_error("%i:duplicate case value", l1 > l2 ? l1 : l2);
         } else if (p[0]->v2 + 1 == p[1]->v1 && p[0]->ind == p[1]->ind) {
-            /* treat "case 1: case 2: case 3:" like "case 1 ... 3: */
+            /* treat "case 1: case 2: case 3:" like "case 1 ... 3:" */
             p[1]->v1 = p[0]->v1;
             tcc_free(p[0]);
             memmove(p, p + 1, (--sw->n - (p - sw->p)) * sizeof *p);
@@ -8245,6 +9143,7 @@ static void case_sort(struct switch_t *sw)
             ++p;
     }
 }
+#endif
 
 static int gcase(struct case_t **base, int len, int dsym)
 {
@@ -8258,6 +9157,33 @@ static int gcase(struct case_t **base, int len, int dsym)
         /* binary search while len > 8, else linear */
         l2 = len > 8 ? len/2 : 0;
         p = base[l2];
+#ifdef TCC_TARGET_TRIRV
+        vdup();
+        if (p->b2)
+            tri_vpush_case_raw(p->q2, t);
+        else
+            vpush64(t, p->v2);
+        if (l2 == 0 && (p->b1 || p->b2 ? tri_u128_eq(p->q1, p->q2) : p->v1 == p->v2)) {
+            gen_op(TOK_EQ); /* jmp to case when equal */
+            gsym_addr(gvtst(0, 0), p->ind);
+        } else {
+            /* case v1 ... v2 */
+            gen_op(TOK_GT); /* jmp over when > V2 */
+            if (len == 1) /* last case test jumps to default when false */
+                dsym = gvtst(0, dsym), e = 0;
+            else
+                e = gvtst(0, 0);
+            vdup();
+            if (p->b1)
+                tri_vpush_case_raw(p->q1, t);
+            else
+                vpush64(t, p->v1);
+            gen_op(TOK_GE); /* jmp to case when >= V1 */
+            gsym_addr(gvtst(0, 0), p->ind);
+            dsym = gcase(base, l2, dsym);
+            gsym(e);
+        }
+#else
         vdup(), vpush64(t, p->v2);
         if (l2 == 0 && p->v1 == p->v2) {
             gen_op(TOK_EQ); /* jmp to case when equal */
@@ -8275,6 +9201,7 @@ static int gcase(struct case_t **base, int len, int dsym)
             dsym = gcase(base, l2, dsym);
             gsym(e);
         }
+#endif
         ++l2, base += l2, len -= l2;
     }
     /* jump automagically will suppress more jumps */
@@ -8725,6 +9652,25 @@ again:
         cr = tcc_malloc(sizeof(struct case_t));
         dynarray_add(&cur_switch->p, &cur_switch->n, cr);
         t = cur_switch->sv.type.t;
+#ifdef TCC_TARGET_TRIRV
+        {
+            int bb;
+            int64_t vv;
+            cr->q1 = cr->q2 = tri_case_expr(t, &bb, &vv);
+            cr->b1 = cr->b2 = bb;
+            cr->v1 = cr->v2 = vv;
+        }
+        if (tok == TOK_DOTS && gnu_ext) {
+            int bb;
+            int64_t vv;
+            next();
+            cr->q2 = tri_case_expr(t, &bb, &vv);
+            cr->b2 = bb;
+            cr->v2 = vv;
+            if (tri_case_cmpq(cr->q2, cr->q1) < 0)
+                tcc_warning("empty case range");
+        }
+#else
         cr->v1 = cr->v2 = value64(expr_const64(), t);
         if (tok == TOK_DOTS && gnu_ext) {
             next();
@@ -8732,6 +9678,7 @@ again:
             if (case_cmp(cr->v2, cr->v1) < 0)
                 tcc_warning("empty case range");
         }
+#endif
         /* case and default are unreachable from a switch under nocode_wanted */
         if (!cur_switch->nocode_wanted)
             cr->ind = gind();
@@ -9120,7 +10067,7 @@ static int decl_designator(init_params *p, CType *type, unsigned long c,
 
     if (!(flags & DIF_SIZE_ONLY) && nb_elems > 1) {
         Sym aref = {0};
-        CType t1;
+        CType t1 = {0};
         int i;
         if (p->sec || (type->t & VT_ARRAY)) {
             /* make init_putv/vstore believe it were a struct */
@@ -9219,18 +10166,26 @@ static void write_ldouble(unsigned char *d, void *s)
    这正是旧 e2e（g=7/{10,20,30}）测不出的原因。 */
 static void tri_write_word45(unsigned char *ptr, int64_t val)
 {
-    unsigned __int128 v = (unsigned __int128)val;
+    tri_u128 v = tri_u128_from_i64(val);
     int k;
     if (val < 0)
-      v += (unsigned __int128)3486784401LL * 3486784401LL * 243;
-    for (k = 0; k < 9; k++) { ptr[k] = (unsigned char)(v % 243); v /= 243; }
+      v = tri_u128_add(v, TRI_FOLD_P45);
+    for (k = 0; k < 9; k++) {
+        ptr[k] = (unsigned char)tri_u128_to_u64(
+                     tri_u128_umod(v, tri_u128_from_u64(243)));
+        v = tri_u128_udiv(v, tri_u128_from_u64(243));
+    }
 }
 
 /* BIGLIT：值已在侧表里是 raw 45-trit 字，直接按 base-243 写 9 tryte。 */
-static void tri_write_word45_u128(unsigned char *ptr, unsigned __int128 v)
+static void tri_write_word45_u128(unsigned char *ptr, tri_u128 v)
 {
     int k;
-    for (k = 0; k < 9; k++) { ptr[k] = (unsigned char)(v % 243); v /= 243; }
+    for (k = 0; k < 9; k++) {
+        ptr[k] = (unsigned char)tri_u128_to_u64(
+                     tri_u128_umod(v, tri_u128_from_u64(243)));
+        v = tri_u128_udiv(v, tri_u128_from_u64(243));
+    }
 }
 /* short = 2 tryte = 10 trit，回绕在 3^10=59049（ternary-isa-design.md:430） */
 static void tri_write_short10(unsigned char *ptr, int64_t val)
@@ -9242,9 +10197,14 @@ static void tri_write_short10(unsigned char *ptr, int64_t val)
 /* __tint2 = 4 tryte = 20 trit，回绕在 3^20=3486784401（2026-11-23 C2 方案 A） */
 static void tri_write_tint2(unsigned char *ptr, int64_t val)
 {
-    unsigned __int128 v = (unsigned __int128)(((val % 3486784401LL) + 3486784401LL) % 3486784401LL);
+    tri_u128 v = tri_u128_from_i64(
+        ((val % 3486784401LL) + 3486784401LL) % 3486784401LL);
     int k;
-    for (k = 0; k < 4; k++) { ptr[k] = (unsigned char)(v % 243); v /= 243; }
+    for (k = 0; k < 4; k++) {
+        ptr[k] = (unsigned char)tri_u128_to_u64(
+                     tri_u128_umod(v, tri_u128_from_u64(243)));
+        v = tri_u128_udiv(v, tri_u128_from_u64(243));
+    }
 }
 #endif
 
@@ -9253,13 +10213,13 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 {
     int bt;
     void *ptr;
-    CType dtype;
+    CType dtype = {0};
     int size, align;
     Section *sec = p->sec;
     uint64_t val;
 #ifdef TCC_TARGET_TRIRV
     int biginit = 0;
-    unsigned __int128 biginitv = 0;
+    tri_u128 biginitv = tri_u128_make(0, 0);
 #endif
 
     dtype = *type;
@@ -9359,7 +10319,7 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
             switch(bt) {
 	    case VT_BOOL:
 #ifdef TCC_TARGET_TRIRV
-                *(char *)ptr = biginit ? (biginitv != 0) : (val != 0);
+                *(char *)ptr = biginit ? !tri_u128_is_zero(biginitv) : (val != 0);
 #else
 		*(char *)ptr = val != 0;
 #endif
@@ -9367,7 +10327,7 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 	    case VT_BYTE:
 #if defined TCC_TARGET_TRIRV
                 if (biginit)
-                    *(unsigned char *)ptr = (unsigned char)(biginitv % 243);
+                    *(unsigned char *)ptr = (unsigned char)tri_u128_to_u64(tri_u128_umod(biginitv, tri_u128_from_u64(243)));
                 else
                     *(unsigned char *)ptr = (unsigned char)(((val % 243) + 243) % 243); /* 1 tryte，mod-243 与 LB 符号扩展兼容 */
 #else
@@ -9377,9 +10337,13 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 	    case VT_SHORT:
 #if defined TCC_TARGET_TRIRV
                 if (biginit) {
-                    unsigned __int128 v = biginitv % 59049;
-                    ((unsigned char *)ptr)[0] = (unsigned char)(v % 243);
-                    ((unsigned char *)ptr)[1] = (unsigned char)((v / 243) % 243);
+                    tri_u128 v = tri_u128_umod(biginitv,
+                                               tri_u128_from_u64(59049));
+                    ((unsigned char *)ptr)[0] = (unsigned char)tri_u128_to_u64(
+                        tri_u128_umod(v, tri_u128_from_u64(243)));
+                    ((unsigned char *)ptr)[1] = (unsigned char)tri_u128_to_u64(
+                        tri_u128_umod(tri_u128_udiv(v, tri_u128_from_u64(243)),
+                                      tri_u128_from_u64(243)));
                 } else
                     tri_write_short10(ptr, val);
 #else
@@ -9389,8 +10353,12 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 	    case VT_FLOAT:
 #if defined TCC_TARGET_TRIRV
                 {   /* TF45 raw base-243（9 tryte；常量池由 gv 的浮点路径分配） */
-                    double dv = vtop->c.f; unsigned __int128 raw = tri_tf45_raw(dv); int fk;
-                    for (fk = 0; fk < 9; fk++) { ((unsigned char *)ptr)[fk] = (unsigned char)(raw % 243); raw /= 243; }
+                    double dv = vtop->c.f; tri_u128 raw = tri_tf45_raw(dv); int fk;
+                    for (fk = 0; fk < 9; fk++) {
+                        ((unsigned char *)ptr)[fk] = (unsigned char)tri_u128_to_u64(
+                            tri_u128_umod(raw, tri_u128_from_u64(243)));
+                        raw = tri_u128_udiv(raw, tri_u128_from_u64(243));
+                    }
                 }
 		break;
 #endif
@@ -9398,16 +10366,24 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 		break;
 	    case VT_DOUBLE:
 #if defined TCC_TARGET_TRIRV
-                {   double dv = vtop->c.d; unsigned __int128 raw = tri_tf45_raw(dv); int fk;
-                    for (fk = 0; fk < 9; fk++) { ((unsigned char *)ptr)[fk] = (unsigned char)(raw % 243); raw /= 243; } }
+                {   double dv = vtop->c.d; tri_u128 raw = tri_tf45_raw(dv); int fk;
+                    for (fk = 0; fk < 9; fk++) {
+                        ((unsigned char *)ptr)[fk] = (unsigned char)tri_u128_to_u64(
+                            tri_u128_umod(raw, tri_u128_from_u64(243)));
+                        raw = tri_u128_udiv(raw, tri_u128_from_u64(243));
+                    } }
 		break;
 #endif
                 write64le(ptr, val);
 		break;
 	    case VT_LDOUBLE:
 #if defined TCC_TARGET_TRIRV
-                {   double dv = (double)vtop->c.ld; unsigned __int128 raw = tri_tf45_raw(dv); int fk;
-                    for (fk = 0; fk < 9; fk++) { ((unsigned char *)ptr)[fk] = (unsigned char)(raw % 243); raw /= 243; } }
+                {   double dv = (double)vtop->c.ld; tri_u128 raw = tri_tf45_raw(dv); int fk;
+                    for (fk = 0; fk < 9; fk++) {
+                        ((unsigned char *)ptr)[fk] = (unsigned char)tri_u128_to_u64(
+                            tri_u128_umod(raw, tri_u128_from_u64(243)));
+                        raw = tri_u128_udiv(raw, tri_u128_from_u64(243));
+                    } }
 		break;
 #endif
                 write_ldouble(ptr, &vtop->c.ld);
@@ -9433,7 +10409,13 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 #if defined TCC_TARGET_TRIRV
                 if (biginit)
                   tri_write_word45_u128(ptr, biginitv);
-                else if (type->t & VT_TINT2)
+                else if (IS_BINCHAR(type->t)) {
+                  unsigned bv = (unsigned)val & 255;
+                  unsigned char *bp = (unsigned char *)ptr;
+                  bp[0] = (unsigned char)(bv % 243);
+                  bp[1] = (unsigned char)((bv / 243) % 243);
+                }
+                else if ((type->t & VT_TINT2) && !IS_TRITN(type->t))
                   tri_write_tint2(ptr, val);   /* __tint2：4 tryte，mod 3^20（C2 方案 A） */
                 else
                   tri_write_word45(ptr, val);
@@ -9524,14 +10506,27 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
 #else
              (t1->t & VT_BTYPE) == VT_INT
 #endif
-            ) || (tok == TOK_STR && (t1->t & VT_BTYPE) == VT_BYTE)) {
+            ) || (tok == TOK_STR && ((t1->t & VT_BTYPE) == VT_BYTE
+#ifdef TCC_TARGET_TRIRV
+                                     || (t1 && IS_BINCHAR(t1->t))
+#endif
+                                     ))) {
 	    len = 0;
             cstr_reset(&initstr);
-            if (size1 != (tok == TOK_STR ? 1 : sizeof(nwchar_t)))
+            if (size1 != (tok == TOK_STR
+#ifdef TCC_TARGET_TRIRV
+                          ? ((t1 && IS_BINCHAR(t1->t)) ? 2 : 1)
+#else
+                          ? 1
+#endif
+                          : sizeof(nwchar_t)))
               tcc_error("unhandled string literal merging");
             while (tok == TOK_STR || tok == TOK_LSTR) {
                 if (initstr.size)
-                  initstr.size -= size1;
+                  /* CString 里每个字符占 1 个元素（host 1 字节 / bchar
+                     2 tryte 但 size 计元素）；只去掉 1 个 NUL。旧代码按
+                     目标 size1 减，bchar 下每段吞掉前一段末字符。 */
+                  initstr.size -= (tok == TOK_STR ? 1 : sizeof(nwchar_t));
                 if (tok == TOK_STR)
                   len += tokc.str.size;
                 else
@@ -9571,11 +10566,17 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
                           if (flags & DIF_CLEAR)
                             break;
                           if (n - i >= 4) {
-                            init_putz(p, c + i * size1, (n - i) * size1);
+                            init_putz(p, c + i * size1,
+                                      (t1 && IS_BINCHAR(t1->t)) ? (n - i)
+                                                        : (n - i) * size1);
                             break;
                           }
                           ch = 0;
-                        } else if (size1 == 1)
+                        } else if (size1 == 1
+#ifdef TCC_TARGET_TRIRV
+                                   || (t1 && IS_BINCHAR(t1->t))
+#endif
+                                   )
                           ch = ((unsigned char *)initstr.data)[i];
                         else
                           ch = ((nwchar_t *)initstr.data)[i];
@@ -9595,7 +10596,7 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
           do_init_list:
             /* zero memory once in advance */
             if (!(flags & (DIF_CLEAR | DIF_SIZE_ONLY | DIF_DIRTY))) {
-                init_putz(p, c, n*size1);
+                init_putz(p, c, (t1 && IS_BINCHAR(t1->t)) ? n : n*size1);
                 flags |= DIF_CLEAR;
             }
 
@@ -10385,7 +11386,7 @@ static int decl(int l)
                    the compilation unit only if they are used */
                 if (sym->type.t & VT_INLINE) {
                     struct InlineFunc *fn;
-                    fn = tcc_malloc(sizeof *fn + strlen(file->filename));
+                    fn = tcc_malloc(sizeof *fn + strlen(file->filename) * sizeof(char));
                     strcpy(fn->filename, file->filename);
                     fn->sym = sym;
                     dynarray_add(&tcc_state->inline_fns,
@@ -10460,7 +11461,7 @@ static int decl(int l)
                            value stays on the stack and its type becomes the
                            declared type, then the object is allocated and the
                            value stored into it.  */
-                        CType atype;
+                        CType atype = {0};
                         Sym *asym;
                         int ar;
                         auto_decl = 0;
@@ -10539,6 +11540,8 @@ static int decl(int l)
                             | VT_ENUM_VAL;
                         sym = sym_push(v, &type, VT_CONST, 0);
                         sym->enum_val = cv;
+                        sym->enum_big = -1;
+                        sym->enum_big_uns = 0;
                         goto constexpr_done;
                     }
 
