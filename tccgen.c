@@ -29,6 +29,12 @@
 #define USING_GLOBALS
 #include "tcc.h"
 
+#ifdef TCC_TARGET_TRIRV
+/* 单对象上限：3^14=4,782,969 tryte（16MiB 栈约 29%，留多对象余量）。
+ * 与 trirv_cc 0.1.39 同界；数组界/多维乘积在 tccgen 统一守。 */
+#define TRI_MAX_ARRAY_BYTES 4782969
+#endif
+
 /********************************************************/
 /* global variables */
 
@@ -3878,6 +3884,12 @@ ST_FUNC int type_size(CType *type, int *a)
             ts = type_size(&s->type, a);
             if (s->c < 0)
                 return s->c;
+#ifdef TCC_TARGET_TRIRV
+            if (s->c == 0 || ts <= 0 ||
+                s->c > TRI_MAX_ARRAY_BYTES / ts)
+                tcc_error("TriRV: array object size exceeds limit %d",
+                          TRI_MAX_ARRAY_BYTES);
+#endif
             return ts * s->c;
         } else {
             *a = PTR_SIZE;
@@ -5925,9 +5937,20 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
 	    }
 check:
             if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
+#ifdef TCC_TARGET_TRIRV
+                int64_t asz;
+                if (vtop->r & VT_BIGLIT)
+                    tcc_error("TriRV: array size exceeds 45-trit limit");
+                asz = (int64_t)vtop->c.i;
+                if (asz <= 0 || asz > TRI_MAX_ARRAY_BYTES)
+                    tcc_error("TriRV: array size outside [1, %d]",
+                              TRI_MAX_ARRAY_BYTES);
+                n = (int)asz;
+#else
                 n = vtop->c.i;
                 if (n < 0)
                     tcc_error("invalid array size");
+#endif
             } else {
                 if (!is_integer_btype(vtop->type.t & VT_BTYPE))
                     tcc_error("size of variable length array should be an integer");

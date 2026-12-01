@@ -71,6 +71,15 @@ static addr_t tri_get_section_base(TCCState *s1, Section *sec)
         if (TRI_SEC_BSS)    { TRI_SEC_BSS->sh_addr    = pos; pos += TRI_SEC_BSS->data_offset; }
         pos = (pos + 8) / 9 * 9;
         if (TRI_SEC_COMMON) { TRI_SEC_COMMON->sh_addr = pos; pos += TRI_SEC_COMMON->data_offset; }
+        /* 全局/字符串数据必须落在栈基址 262144 之下（向上栈从该址起）；
+           与 trirv_cc 的 256K 数据区口径一致。曾允许 300K 全局，
+           与 main 帧保存槽静默重叠。 */
+        if (pos > 262144) {
+            fprintf(stderr,
+                    "TriRV: global data top %llu exceeds stack base 262144\n",
+                    (unsigned long long)pos);
+            exit(1);
+        }
         TRI_LAYOUT_DONE = 1;
     }
     return sec->sh_addr;

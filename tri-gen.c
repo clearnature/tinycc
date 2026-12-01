@@ -713,15 +713,38 @@ static void tri_sp_adjust(long long n)
     }
 }
 
+/* sp + off 物化到 rd（off 可负；超 7-trit 窗用 45-trit 补码）。 */
+static void tri_sp_addr(int rd, long long off)
+{
+    if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
+        TRI_ADDI(rd, TRI_SP, (int)off);
+    } else {
+        unsigned __int128 x = (unsigned __int128)(int64_t)off;
+        if (off < 0)
+            x += (unsigned __int128)3486784401ULL * 3486784401ULL * 243;
+        tri_load_imm_hw(TRI_T0, x);
+        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, rd, TRI_SP,
+                    TRI_ADD_FUNCT, TRI_T0));
+    }
+}
+
 static void tri_store_sp(int off, int reg)
 {
-    if (off >= 0 && off <= TRI_IMM7_MAX) {
+    if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
         o(TRI_ENC_S(TRI_OP_STORE, off, reg, TRI_SP, 2));
     } else {
-        tri_load_imm_hw(TRI_T1, (unsigned __int128)off);
-        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
-                    TRI_ADD_FUNCT, TRI_T0));
+        tri_sp_addr(TRI_T0, off);
         o(TRI_ENC_S(TRI_OP_STORE, 0, reg, TRI_T0, 2));
+    }
+}
+
+static void tri_fstore_sp(long long off, int freg)
+{
+    if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
+        o(TRI_ENC_S(TRI_FSW_OP, (int)off, freg, TRI_SP, 3));
+    } else {
+        tri_sp_addr(TRI_T0, off);
+        o(TRI_ENC_S(TRI_FSW_OP, 0, freg, TRI_T0, 3));
     }
 }
 
@@ -739,17 +762,25 @@ static void tri_load_t6(int rd, int off)
 
 static void tri_load_sp(int rd, int off)
 {
-    if (off >= 0 && off <= TRI_IMM7_MAX) {
+    if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
         o(TRI_ENC_I(TRI_OP_LOAD, off, TRI_SP, 2, rd));
     } else {
-        tri_load_imm_hw(TRI_T1, (unsigned __int128)off);
-        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
-                    TRI_ADD_FUNCT, TRI_T0));
+        tri_sp_addr(TRI_T0, off);
         o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_T0, 2, rd));
     }
 }
 
-/* ---- 函数序/跋（帧：9-tryte；ra@s0-9、s0@s0-18；序言 5 槽回填） ---- */
+static void tri_fload_sp(int rd, long long off)
+{
+    if (off >= -TRI_IMM7_MAX && off <= TRI_IMM7_MAX) {
+        o(TRI_ENC_I(TRI_FLW_OP, (int)off, TRI_SP, 1, rd));
+    } else {
+        tri_sp_addr(TRI_T0, off);
+        o(TRI_ENC_I(TRI_FLW_OP, 0, TRI_T0, 1, rd));
+    }
+}
+
+/* ---- 函数序/跋（向上帧：保存槽 @S/S+9；s0=S+d+18；序言回填 20 槽） ---- */
 static int func_sub_sp_offset, num_va_regs, func_va_list_ofs;
 
 ST_FUNC void gfunc_prolog(Sym *func_sym)
@@ -861,34 +892,41 @@ ST_FUNC void arch_transfer_ret_regs(int aftercall)
 ST_FUNC void gfunc_epilog(void)
 {
     int d, saved_ind;
+    long long total;
 
     d = ((-loc + 8) / 9) * 9;                    /* 9-tryte 对齐帧大小 */
+    total = (long long)d + 18;                   /* 帧 + 保存槽（s0@0,ra@9） */
 
-    TRI_ADDI(TRI_SP, TRI_S0, 0);                          /* sp = s0（旧 sp）；varargs 槽已在帧内 */
-    o(TRI_ENC_I(TRI_OP_LOAD, -9, TRI_S0, 2, TRI_RA));     /* LW ra,-9(s0) */
-    o(TRI_ENC_I(TRI_OP_LOAD, -18, TRI_S0, 2, TRI_S0));    /* LW s0,-18(s0) */
-    TRI_JALR(0, TRI_RA);                                   /* ret */
+    /* 向上栈：s0 = 旧 sp + d + 18；局部/形参 s0+负偏移落在帧内。
+       epilog：sp = s0 - (d+18) = 旧 sp，恢复 s0/ra 后返回。 */
+    if (total <= TRI_IMM7_MAX) {
+        TRI_ADDI(TRI_SP, TRI_S0, -(int)total);
+    } else {
+        tri_load_imm_hw(TRI_T1, (unsigned __int128)total);
+        o(TRI_ENC_R(TRI_SUB_OP, TRI_SUB_FUNCT2, TRI_T1, TRI_S0,
+                    TRI_SUB_FUNCT, TRI_SP));
+    }
+    o(TRI_ENC_I(TRI_OP_LOAD, 9, TRI_SP, 2, TRI_RA));      /* LW ra,9(sp) */
+    o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_SP, 2, TRI_S0));      /* LW s0,0(sp) */
+    TRI_JALR(0, TRI_RA);
 
     saved_ind = ind;
     ind = func_sub_sp_offset;
     int pstart = ind;
-    if (d <= TRI_IMM7_MAX) {
-        TRI_ADDI(TRI_SP, TRI_SP, -d);                          /* addi sp,sp,-d */
-        o(TRI_ENC_S(TRI_OP_STORE, d - 9, TRI_RA, TRI_SP, 2));  /* SW ra,d-9(sp) */
-        o(TRI_ENC_S(TRI_OP_STORE, d - 18, TRI_S0, TRI_SP, 2)); /* SW s0,d-18(sp) */
-        TRI_ADDI(TRI_S0, TRI_SP, d);                           /* addi s0,sp,d */
+    if (total <= TRI_IMM7_MAX) {
+        o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_S0, TRI_SP, 2));  /* SW s0,0(sp) */
+        o(TRI_ENC_S(TRI_OP_STORE, 9, TRI_RA, TRI_SP, 2));  /* SW ra,9(sp) */
+        TRI_ADDI(TRI_S0, TRI_SP, (int)total);              /* s0 = S+d+18 */
+        TRI_ADDI(TRI_SP, TRI_SP, d);                       /* sp = S+d */
     } else {
-        /* 大帧：d 超出 ADDI 7-trit 窗，物化到 T1 再算地址 */
-        tri_load_imm_hw(TRI_T1, (unsigned __int128)d);          /* t1 = d */
-        o(TRI_ENC_R(TRI_SUB_OP, TRI_SUB_FUNCT2, TRI_T1, TRI_SP,
-                    TRI_SUB_FUNCT, TRI_SP));                    /* sub sp,sp,t1 */
+        /* 大帧：先存 s0/ra，再物化帧顶 S+d */
+        tri_load_imm_hw(TRI_T1, (unsigned __int128)d);
+        o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_S0, TRI_SP, 2));
+        o(TRI_ENC_S(TRI_OP_STORE, 9, TRI_RA, TRI_SP, 2));
         o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
-                    TRI_ADD_FUNCT, TRI_T0));                    /* t0 = sp + d = old sp */
-        TRI_ADDI(TRI_T0, TRI_T0, -9);
-        o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_RA, TRI_T0, 2));       /* sw ra,0(t0) */
-        TRI_ADDI(TRI_T0, TRI_T0, -9);
-        o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_S0, TRI_T0, 2));       /* sw s0,0(t0) */
-        TRI_ADDI(TRI_S0, TRI_T0, 18);                           /* s0 = old sp */
+                    TRI_ADD_FUNCT, TRI_T0));               /* t0 = S+d */
+        TRI_ADDI(TRI_SP, TRI_T0, 0);                       /* sp = S+d */
+        TRI_ADDI(TRI_S0, TRI_T0, 18);                      /* s0 = S+d+18 */
     }
     while (ind - pstart < 20 * 4) TRI_NOP();
     ind = saved_ind;
@@ -945,10 +983,11 @@ ST_FUNC void gfunc_call(int nb_args)
         is_float[i] = (bt == VT_FLOAT || bt == VT_DOUBLE || bt == VT_LDOUBLE);
     }
 
-    /* 参数块放在当前 sp 之下；被调方帧继续向下，不会覆盖块。
-       实参按声明序求值/存放；块内索引=显式实参序号（不含隐藏 sret）。 */
+    /* 向上栈：参数块放在当前 sp 之上 [S, S+block)，sp 抬到块顶；
+       被调方帧继续向上，不会覆盖块。块基址相对 sp 为 -block_bytes。 */
+    int block_off = -block_bytes;
     if (block_bytes)
-        tri_sp_adjust(-block_bytes);
+        tri_sp_adjust(block_bytes);
 
     for (i = 0; i < nb_args; i++) {
         int ii = nb_args - 1 - i;        /* 本次装载 arg_ii（逆序，隐藏 sret 最后） */
@@ -966,24 +1005,17 @@ ST_FUNC void gfunc_call(int nb_args)
                 gaddrof();               /* struct 实参传地址 */
                 vtop->type.t = VT_PTR;   /* 让 gv 真正加载地址值 */
                 gv(RC_INT);
-                tri_store_sp(slot * 9, ireg(vtop->r));
+                tri_store_sp(block_off + slot * 9, ireg(vtop->r));
             } else if (is_float[ii]) {
                 int fr = (ii < 8) ? ii : -1;
                 gv(fr >= 0 ? RC_F(fr) : RC_FLOAT);
                 {
                     int fidx = freg(vtop->r);
-                    if (slot * 9 <= TRI_IMM7_MAX)
-                        o(TRI_ENC_S(TRI_FSW_OP, slot * 9, fidx, TRI_SP, 3));
-                    else {
-                        tri_load_imm_hw(TRI_T1, (unsigned __int128)(slot * 9));
-                        o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, TRI_T1, TRI_SP,
-                                    TRI_ADD_FUNCT, TRI_T0));
-                        o(TRI_ENC_S(TRI_FSW_OP, 0, fidx, TRI_T0, 3));
-                    }
+                    tri_fstore_sp(block_off + slot * 9, fidx);
                 }
             } else {
                 gv(RC_INT);
-                tri_store_sp(slot * 9, ireg(vtop->r));
+                tri_store_sp(block_off + slot * 9, ireg(vtop->r));
             }
         } else {
             if (abt == VT_STRUCT) {
@@ -1011,17 +1043,17 @@ ST_FUNC void gfunc_call(int nb_args)
         for (s = 0; s < nreg && s < explicit_n; s++) {
             int abs = hidden + s;
             if (is_float[abs])
-                o(TRI_ENC_I(TRI_FLW_OP, s * 9, TRI_SP, 1, abase + s));
+                tri_fload_sp(abase + s, block_off + s * 9);
             else
-                tri_load_sp(10 + abase + s, s * 9);
+                tri_load_sp(10 + abase + s, block_off + s * 9);
         }
-        TRI_ADDI(TRI_T6, TRI_SP, 0);     /* t6 = 参数块基址 */
+        tri_sp_addr(TRI_T6, block_off);  /* t6 = 参数块基址（sp-block） */
     }
 
     gcall_or_jmp(1);
 
     if (block_bytes)
-        tri_sp_adjust(block_bytes);
+        tri_sp_adjust(-block_bytes);
     tcc_free(is_float);
 
     vtop -= nb_args + 1;
