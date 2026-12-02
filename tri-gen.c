@@ -619,14 +619,19 @@ ST_FUNC tri_u128 tri_tf45_raw(double v)
     /* guest 的 double 就是 TF45 raw（9 tryte）：编码恒等，直接返回。
      * 不再做任何浮点归一化/舍入，因此编码器自身不依赖 3.0/0.5 等
      * 浮点常量，彻底断开“常量池跨代漂移”的反馈环。 */
-    union { double d; unsigned long u; } bits;
-    unsigned long p64 = 1;
-    int i;
-    bits.d = v;
-    for (i = 0; i < 64; i++)
-        p64 *= 2;                       /* 2^64 < 3^45，单字精确 */
-    return tri_u128_make((uint64_t)(bits.u / p64),
-                         (uint64_t)(bits.u % p64));
+    {
+        /* raw 是 9 个 base-243 tryte，不是 64-bit 位模式。旧 union/2^64
+           只保留低 64 位，raw >= 2^64 的大常量（100.5/1e8）被截成 0。
+           按 9 字节累加，任何 TF45 raw 都完整保留。 */
+        const unsigned char *p = (const unsigned char *)&v;
+        tri_u128 r = tri_u128_from_u64(0);
+        int i;
+        /* p[0] 是低 tryte；Horner 必须从最高字节往低走。 */
+        for (i = TRI_UNITS_PER_WORD - 1; i >= 0; i--)
+            r = tri_u128_add(tri_u128_mul(r, tri_u128_from_u64(243)),
+                             tri_u128_from_u64(p[i]));
+        return r;
+    }
 #else
 
     tri_u128 base = tri_u128_mul(tri_u128_from_u64((uint64_t)TRI_TF_MAX_EXP),
