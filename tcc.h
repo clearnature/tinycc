@@ -1831,6 +1831,7 @@ ST_FUNC void gen_clear_cache(void);
 /* ------------ tri-gen.c ------------ */
 #ifdef TCC_TARGET_TRIRV
 ST_FUNC int tri_output_file(TCCState *s1, const char *filename);
+ST_FUNC int tri_link_driver(int argc, char **argv);
 ST_FUNC const TargetInfo *tcc_target_info(void);    /* P1 目标描述查询 */
 ST_FUNC void gen_tritn_narrow(int n, int uns);      /* P5：mod 3^n + n-trit 符号 */
 ST_FUNC void gen_binint_narrow(int n);              /* B1.1：mod 2^n */

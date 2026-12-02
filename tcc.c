@@ -300,6 +300,13 @@ static unsigned getclock_ms(void)
 int main(int argc, char **argv)
 {
     TCCState *s, *s1;
+#ifdef TCC_TARGET_TRIRV
+    /* P2：.trvo 输入 = 多 TU 链接模式（不进入 tcc 编译驱动）。 */
+    {
+        int lr = tri_link_driver(argc, argv);
+        if (lr >= 0) return lr;
+    }
+#endif
     int ret, opt, n = 0, t = 0, done;
     unsigned start_time = 0, end_time = 0;
     const char *first_file;

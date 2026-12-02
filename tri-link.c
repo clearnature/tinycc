@@ -533,11 +533,17 @@ static int tri_write_elf(TCCState *s1, const char *filename, TriObjImage *img)
 }
 
 /* ---- writer 分派：.o/.elf → ELF，其余 → TRV1（默认不变） ---- */
+static int tri_write_object(TCCState *s1, const char *filename);
+
 ST_FUNC int tri_output_file(TCCState *s1, const char *filename)
 {
     TriObjImage img;
     const char *dot = strrchr(filename, '.');
     int rc;
+    /* .trvo = P2 可重定位目标（不带 _start/入口，允许无 main、UNDEF）；
+     * .o 继续走既有 ELF ET_REL 检查产物，保持 writer 契约。 */
+    if (dot && !strcmp(dot, ".trvo"))
+        return tri_write_object(s1, filename);
     memset(&img, 0, sizeof img);
     if (tri_build_image(s1, &img) != 0)
         return -1;
@@ -571,6 +577,759 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
     (void)s1; (void)rel; (void)type; (void)ptr; (void)addr; (void)val;
     fprintf(stderr, "TriRV: no ELF relocations\n");
     exit(1);
+}
+
+
+/* =====================================================================
+ * P2：TRVOBJ 可重定位目标 + 多 TU 链接（2026-12-03）
+ *
+ * 目标文件只序列化“未应用补丁”的 TU：
+ *   text words（不含 _start/__tri_syscall 前置块）
+ *   rodata/data 原始字节 + .rela 记录
+ *   symtab（含 local/global/UNDEF 名字与 section 相对偏移）
+ *   TRI_PATCHES（JAL/LUI 的符号+加数+rd）
+ * 链接时统一布局、解析符号、回填补丁，再写 TRV1。
+ * ===================================================================== */
+#define TRI_OBJ_MAGIC "TRVOBJ1\n"
+#define TRI_OBJ_END   0x54525645u   /* "TRVE" */
+
+typedef struct {
+    int idx;            /* symtab 下标；动态 UNDEF 为 -1 */
+    int bind;           /* 0 local, 1 global, 2 weak */
+    int sec;            /* 0 undef, 1 text, 2 rodata, 3 data, 4 bss, 5 common */
+    uint32_t value;
+    uint32_t size;
+    const char *name;
+} TriObjSym;
+
+typedef struct {
+    TCCState *s1;
+    TriObjSym *sym;
+    int nsym, cap;
+    int *map;           /* symtab 下标 -> 对象符号 id（1 基） */
+    int nmap;
+} TriObjCtx;
+
+/* TRVOBJ 用 5 个 base-243 数字编码 u32（20 trit），所有文件字节
+ * 0..242；guest 1-tryte char 与文本 fgetc 可无损直读，不依赖
+ * write8/read8 的二进制双 tryte 通道。 */
+static void tri_obj_wr32(FILE *f, uint32_t v)
+{
+    int i;
+    for (i = 0; i < 6; i++) {          /* 6 tryte = 30 trit，完整容纳 u32/addend */
+        fputc((int)(v % 243), f);
+        v /= 243;
+    }
+}
+
+static int tri_obj_secid(TCCState *s1, int shndx)
+{
+    Section *sec;
+    if (shndx == SHN_UNDEF) return 0;
+    if (shndx == SHN_COMMON) return 5;
+    if (shndx < 0 || shndx >= s1->nb_sections) return 0;
+    sec = s1->sections[shndx];
+    if (!sec) return 0;
+    if (sec == text_section) return 1;
+    if (sec == rodata_section) return 2;
+    if (sec == data_section) return 3;
+    if (sec == bss_section) return 4;
+    if (sec == common_section) return 5;
+    return 0;
+}
+
+static int tri_obj_add(TriObjCtx *c, int idx, int bind, int sec,
+                       uint32_t value, uint32_t size, const char *name)
+{
+    int id;
+    if (c->nsym + 1 >= c->cap) {
+        c->cap = c->cap ? c->cap * 2 : 64;
+        c->sym = tcc_realloc(c->sym, c->cap * sizeof(*c->sym));
+    }
+    id = ++c->nsym;
+    c->sym[id - 1].idx = idx;
+    c->sym[id - 1].bind = bind;
+    c->sym[id - 1].sec = sec;
+    c->sym[id - 1].value = value;
+    c->sym[id - 1].size = size;
+    c->sym[id - 1].name = name;
+    if (idx > 0 && idx < c->nmap) c->map[idx] = id;
+    return id;
+}
+
+static int tri_obj_find_name(TCCState *s1, const char *name)
+{
+    int i, n = s1->symtab->data_offset / sizeof(ElfW(Sym));
+    ElfW(Sym) *syms = (ElfW(Sym) *)s1->symtab->data;
+    const char *str = (const char *)s1->symtab->link->data;
+    int fallback = 0;
+    for (i = 1; i < n; i++) {
+        if (!syms[i].st_name || strcmp(str + syms[i].st_name, name))
+            continue;
+        if (syms[i].st_shndx != SHN_UNDEF && syms[i].st_shndx != SHN_COMMON)
+            return i;
+        if (!fallback) fallback = i;
+    }
+    return fallback;
+}
+
+/* 补丁/重定位符号 -> 对象符号 id。idx 快照优先，未定义时按名回退；
+ * 都落空则登记 UNDEF（最终链接期诚实报错）。 */
+static int tri_obj_sym_for(TriObjCtx *c, int idx, const char *name)
+{
+    TCCState *s1 = c->s1;
+    ElfW(Sym) *syms = (ElfW(Sym) *)s1->symtab->data;
+    const char *str = (const char *)s1->symtab->link->data;
+    int n = s1->symtab->data_offset / sizeof(ElfW(Sym));
+    if (idx > 0 && idx < n && c->map[idx] > 0)
+        return c->map[idx];
+    /* 同名 UNDEF 可能因声明/定义条目不同而重复登记；对象内按名复用，
+     * 保证预扫描后补丁写回不会新增越过符号表计数的 id。 */
+    if (name && *name) {
+        int k;
+        for (k = 0; k < c->nsym; k++)
+            if (c->sym[k].sec == 0 && !strcmp(c->sym[k].name, name))
+                return k + 1;
+    }
+    if (name && *name) {
+        int fi = tri_obj_find_name(s1, name);
+        if (fi > 0 && c->map[fi] > 0)
+            return c->map[fi];
+        if (fi > 0) {
+            ElfW(Sym) *es = &syms[fi];
+            int bind = ELFW(ST_BIND)(es->st_info);
+            return tri_obj_add(c, fi, bind == STB_WEAK ? 2 : bind == STB_GLOBAL ? 1 : 0,
+                               tri_obj_secid(s1, es->st_shndx), es->st_value,
+                               es->st_size, str + es->st_name);
+        }
+        return tri_obj_add(c, -1, 1, 0, 0, 0, name);
+    }
+    if (idx > 0 && idx < n) {
+        ElfW(Sym) *es = &syms[idx];
+        int bind = ELFW(ST_BIND)(es->st_info);
+        return tri_obj_add(c, idx, bind == STB_WEAK ? 2 : bind == STB_GLOBAL ? 1 : 0,
+                           tri_obj_secid(s1, es->st_shndx), es->st_value,
+                           es->st_size, es->st_name ? str + es->st_name : "");
+    }
+    return 0;
+}
+
+static int tri_write_object(TCCState *s1, const char *filename)
+{
+    FILE *f;
+    Section *ro = rodata_section, *da = data_section;
+    Section *bs = bss_section, *co = common_section;
+    int text_bytes = text_section ? text_section->data_offset : 0;
+    int nwords = text_bytes / 4;
+    uint32_t rolen = ro ? ro->data_offset : 0;
+    uint32_t dalen = da ? da->data_offset : 0;
+    uint32_t blen = bs ? bs->data_offset : 0;
+    uint32_t clen = co ? co->data_offset : 0;
+    TriObjCtx c;
+    int i, nsyms;
+    ElfW(Sym) *syms;
+
+    if (text_bytes & 3) {
+        fprintf(stderr, "TriRV: object text not 4-aligned\n");
+        return -1;
+    }
+    if ((rolen && !ro->data) || (dalen && !da->data)) {
+        fprintf(stderr, "TriRV: object data section without bytes\n");
+        return -1;
+    }
+    memset(&c, 0, sizeof c);
+    c.s1 = s1;
+    nsyms = s1->symtab->data_offset / sizeof(ElfW(Sym));
+    c.nmap = nsyms;
+    c.map = tcc_malloc((nsyms ? nsyms : 1) * sizeof(int));
+    for (i = 0; i < nsyms; i++) c.map[i] = 0;
+
+    /* 先登记所有非空名字符号：全局定义供跨 TU 解析，local 定义供本 TU
+     * 补丁/重定位按 id 引用；UNDEF global 也登记，链接期再解析。 */
+    syms = (ElfW(Sym) *)s1->symtab->data;
+    for (i = 1; i < nsyms; i++) {
+        ElfW(Sym) *es = &syms[i];
+        int bind, sec;
+        const char *nm;
+        if (!es->st_name) continue;
+        nm = (const char *)s1->symtab->link->data + es->st_name;
+        if (!nm || !*nm) continue;
+        bind = ELFW(ST_BIND)(es->st_info);
+        sec = tri_obj_secid(s1, es->st_shndx);
+        if (sec == 0 && bind == STB_LOCAL) continue;
+        if (c.map[i] > 0) continue;
+        tri_obj_add(&c, i, bind == STB_WEAK ? 2 : bind == STB_GLOBAL ? 1 : 0,
+                    sec, es->st_value, es->st_size, nm);
+    }
+
+    /* 补丁/重定位可能引入新的 UNDEF 符号；必须在写 SYMS 计数前
+     * 预扫描，否则后续新增 id 会越过已写符号表。 */
+    for (i = 0; i < NTP; i++) {
+        struct tri_patch *p = &TRI_PATCHES[i];
+        if (!tri_obj_sym_for(&c, p->elf_idx, p->name)) {
+            fprintf(stderr, "TriRV: object patch has no symbol\n");
+            return -1;
+        }
+    }
+    {
+        int secid;
+        for (secid = 2; secid <= 3; secid++) {
+            Section *sec = secid == 2 ? ro : da;
+            char relname[64];
+            Section *rel;
+            int k, nr;
+            if (!sec) continue;
+            snprintf(relname, sizeof relname, ".rela%s", sec->name);
+            rel = tri_find_section(s1, relname);
+            if (!rel || !rel->data_offset) continue;
+            nr = rel->data_offset / (int)sizeof(ElfW_Rel);
+            for (k = 0; k < nr; k++) {
+                ElfW_Rel *rp = (ElfW_Rel *)rel->data + k;
+                int si = ELFW(R_SYM)(rp->r_info);
+                const char *nm = NULL;
+                if (si > 0 && si < nsyms && syms[si].st_name)
+                    nm = (const char *)s1->symtab->link->data + syms[si].st_name;
+                tri_obj_sym_for(&c, si, nm);
+            }
+        }
+    }
+
+    f = fopen(filename, "w");
+    if (!f) {
+        fprintf(stderr, "TriRV: cannot write %s\n", filename);
+        return -1;
+    }
+    fwrite(TRI_OBJ_MAGIC, 1, 8, f);
+    tri_obj_wr32(f, 1);             /* version */
+    tri_obj_wr32(f, (uint32_t)nwords);
+    for (i = 0; i < nwords; i++)
+        tri_obj_wr32(f, tri_text_words[i]);
+    tri_obj_wr32(f, rolen);
+    if (rolen) fwrite(ro->data, 1, rolen, f);
+    tri_obj_wr32(f, dalen);
+    if (dalen) fwrite(da->data, 1, dalen, f);
+    tri_obj_wr32(f, blen);
+    tri_obj_wr32(f, clen);
+
+    tri_obj_wr32(f, (uint32_t)c.nsym);
+    for (i = 0; i < c.nsym; i++) {
+        TriObjSym *sy = &c.sym[i];
+        uint32_t nl = (uint32_t)strlen(sy->name);
+        tri_obj_wr32(f, (uint32_t)sy->bind);
+        tri_obj_wr32(f, (uint32_t)sy->sec);
+        tri_obj_wr32(f, sy->value);
+        tri_obj_wr32(f, sy->size);
+        tri_obj_wr32(f, nl);
+        if (nl) fwrite(sy->name, 1, nl, f);
+    }
+
+    tri_obj_wr32(f, (uint32_t)NTP);
+    for (i = 0; i < NTP; i++) {
+        struct tri_patch *p = &TRI_PATCHES[i];
+        int sid = tri_obj_sym_for(&c, p->elf_idx, p->name);
+        if (!sid) {
+            fprintf(stderr, "TriRV: object patch has no symbol\n");
+            fclose(f); return -1;
+        }
+        tri_obj_wr32(f, (uint32_t)p->text_off);
+        tri_obj_wr32(f, (uint32_t)p->kind);
+        tri_obj_wr32(f, (uint32_t)sid);
+        tri_obj_wr32(f, (uint32_t)p->addend);
+        tri_obj_wr32(f, (uint32_t)p->rd);
+    }
+
+    /* .rela.rodata / .rela.data：只序列化 R_DATA_PTR/R_DATA_32 及同类记录；
+     * 链接器按目标 section 布局回填。 */
+    {
+        int nrel = 0, secid;
+        for (secid = 2; secid <= 3; secid++) {
+            Section *sec = secid == 2 ? ro : da;
+            char relname[64];
+            Section *rel;
+            int k, nr;
+            if (!sec) continue;
+            snprintf(relname, sizeof relname, ".rela%s", sec->name);
+            rel = tri_find_section(s1, relname);
+            if (!rel || !rel->data_offset) continue;
+            nrel += rel->data_offset / (int)sizeof(ElfW_Rel);
+        }
+        tri_obj_wr32(f, (uint32_t)nrel);
+        for (secid = 2; secid <= 3; secid++) {
+            Section *sec = secid == 2 ? ro : da;
+            char relname[64];
+            Section *rel;
+            int k, nr;
+            if (!sec) continue;
+            snprintf(relname, sizeof relname, ".rela%s", sec->name);
+            rel = tri_find_section(s1, relname);
+            if (!rel || !rel->data_offset) continue;
+            nr = rel->data_offset / (int)sizeof(ElfW_Rel);
+            for (k = 0; k < nr; k++) {
+                ElfW_Rel *rp = (ElfW_Rel *)rel->data + k;
+                int si = ELFW(R_SYM)(rp->r_info);
+                int ty = ELFW(R_TYPE)(rp->r_info);
+                const char *nm = NULL;
+                int sid;
+                ElfW(Sym) *es;
+                if (si > 0 && si < nsyms) {
+                    es = &syms[si];
+                    if (es->st_name)
+                        nm = (const char *)s1->symtab->link->data + es->st_name;
+                }
+                sid = tri_obj_sym_for(&c, si, nm);
+                tri_obj_wr32(f, (uint32_t)secid);
+                tri_obj_wr32(f, (uint32_t)rp->r_offset);
+                tri_obj_wr32(f, (uint32_t)sid);
+                tri_obj_wr32(f, (uint32_t)rp->r_addend);
+                tri_obj_wr32(f, (uint32_t)ty);
+            }
+        }
+    }
+    tri_obj_wr32(f, TRI_OBJ_END);
+    fclose(f);
+    tcc_free(c.map);
+    tcc_free(c.sym);
+    return 0;
+}
+
+
+/* ---------------- TRVOBJ 读取 / 链接 ---------------- */
+typedef struct {
+    uint32_t bind, sec, value, size;
+    char *name;
+} LdSym;
+
+typedef struct {
+    uint32_t text_off, kind, symid, rd;
+    int32_t addend;
+} LdPatch;
+
+typedef struct {
+    uint32_t sec, off, symid, type;
+    int32_t addend;
+} LdRel;
+
+typedef struct {
+    uint32_t *text;
+    uint32_t nwords;
+    unsigned char *ro, *data;
+    uint32_t rolen, datalen, bsslen, commonlen;
+    LdSym *syms;
+    uint32_t nsyms;
+    LdPatch *patches;
+    uint32_t npatches;
+    LdRel *rels;
+    uint32_t nrels;
+    uint32_t text_base;         /* 绝对 tryte 地址（含 56 字节前置块） */
+    uint32_t ro_base, data_base, bss_base, common_base;
+} LdObj;
+
+typedef struct {
+    const char *name;
+    uint32_t addr, size;
+    int bind;                   /* 0 local, 1 global, 2 weak */
+    int sec;
+    LdObj *obj;
+    uint32_t sid;
+} LdGlobal;
+
+/* 读一个 octet。guest 的 FILE 二进制流是 [lo,hi] 双 tryte 编码
+ * （write8/read8 ABI），必须走 fread8 解码；宿主保持 fgetc。 */
+static int ld_u32(FILE *f, uint32_t *v)
+{
+    uint64_t acc = 0, mul = 1;
+    int i;
+    for (i = 0; i < 6; i++) {
+        int c = fgetc(f);
+        if (c < 0) return -1;
+        acc += (uint64_t)c * mul;
+        mul *= 243;
+    }
+    *v = (uint32_t)acc;
+    return 0;
+}
+
+static int ld_bytes(FILE *f, void *buf, uint32_t n)
+{
+    unsigned char *p = buf;
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        int c = fgetc(f);
+        if (c < 0) return -1;
+        p[i] = (unsigned char)c;
+    }
+    return 0;
+}
+
+static void ld_tcc_free(LdObj *o, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        uint32_t j;
+        tcc_free(o[i].text); tcc_free(o[i].ro); tcc_free(o[i].data);
+        for (j = 0; j < o[i].nsyms; j++) tcc_free(o[i].syms[j].name);
+        tcc_free(o[i].syms); tcc_free(o[i].patches); tcc_free(o[i].rels);
+    }
+    tcc_free(o);
+}
+
+static int tri_ld_read(const char *path, LdObj *o)
+{
+    FILE *f;
+    char magic[8];
+    uint32_t ver, end;
+    uint32_t i;
+    memset(o, 0, sizeof *o);
+    f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "TriRV link: cannot open %s\n", path);
+        return -1;
+    }
+    if (ld_bytes(f, magic, 8) || memcmp(magic, TRI_OBJ_MAGIC, 8)) {
+        fprintf(stderr, "TriRV link: %s is not TRVOBJ\n", path);
+        fclose(f); return -1;
+    }
+    if (ld_u32(f, &ver) || ver != 1) {
+        fprintf(stderr, "TriRV link: %s bad version\n", path);
+        fclose(f); return -1;
+    }
+    if (ld_u32(f, &o->nwords) || o->nwords > (1u << 26)) goto bad;
+    o->text = tcc_malloc((o->nwords ? o->nwords : 1) * sizeof(uint32_t));
+    for (i = 0; i < o->nwords; i++)
+        if (ld_u32(f, &o->text[i])) goto bad;
+    if (ld_u32(f, &o->rolen) || o->rolen > (1u << 26)) goto bad;
+    o->ro = tcc_malloc(o->rolen ? o->rolen : 1);
+    if (ld_bytes(f, o->ro, o->rolen)) goto bad;
+    if (ld_u32(f, &o->datalen) || o->datalen > (1u << 26)) goto bad;
+    o->data = tcc_malloc(o->datalen ? o->datalen : 1);
+    if (ld_bytes(f, o->data, o->datalen)) goto bad;
+    if (ld_u32(f, &o->bsslen) || ld_u32(f, &o->commonlen)) goto bad;
+    if (ld_u32(f, &o->nsyms) || o->nsyms > (1u << 22)) goto bad;
+    o->syms = tcc_mallocz((o->nsyms ? o->nsyms : 1) * sizeof(LdSym));
+    for (i = 0; i < o->nsyms; i++) {
+        uint32_t nl;
+        LdSym *sy = &o->syms[i];
+        if (ld_u32(f, &sy->bind) || ld_u32(f, &sy->sec) ||
+            ld_u32(f, &sy->value) || ld_u32(f, &sy->size) ||
+            ld_u32(f, &nl) || nl > (1u << 20)) goto bad;
+        sy->name = tcc_malloc(nl + 1);
+        if (ld_bytes(f, sy->name, nl)) goto bad;
+        sy->name[nl] = 0;
+    }
+    if (ld_u32(f, &o->npatches) || o->npatches > (1u << 22)) goto bad;
+    o->patches = tcc_mallocz((o->npatches ? o->npatches : 1) * sizeof(LdPatch));
+    for (i = 0; i < o->npatches; i++) {
+        uint32_t add;
+        LdPatch *pp = &o->patches[i];
+        if (ld_u32(f, &pp->text_off) || ld_u32(f, &pp->kind) ||
+            ld_u32(f, &pp->symid) || ld_u32(f, &add) ||
+            ld_u32(f, &pp->rd)) goto bad;
+        pp->addend = (int32_t)add;
+    }
+    if (ld_u32(f, &o->nrels) || o->nrels > (1u << 22)) goto bad;
+    o->rels = tcc_mallocz((o->nrels ? o->nrels : 1) * sizeof(LdRel));
+    for (i = 0; i < o->nrels; i++) {
+        uint32_t add;
+        LdRel *rp = &o->rels[i];
+        if (ld_u32(f, &rp->sec) || ld_u32(f, &rp->off) ||
+            ld_u32(f, &rp->symid) || ld_u32(f, &add) ||
+            ld_u32(f, &rp->type)) goto bad;
+        rp->addend = (int32_t)add;
+    }
+    if (ld_u32(f, &end) || end != TRI_OBJ_END) goto bad;
+    fclose(f);
+    return 0;
+bad:
+    fprintf(stderr, "TriRV link: corrupt object %s\n", path);
+    fclose(f);
+    return -1;
+}
+
+static uint32_t ld_align9(uint32_t x) { return (x + 8) / 9 * 9; }
+
+static LdGlobal *ld_find_global(LdGlobal *g, int n, const char *name)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (!strcmp(g[i].name, name)) return &g[i];
+    return NULL;
+}
+
+static uint32_t ld_resolve(LdObj *o, uint32_t sid, LdGlobal *g, int ng,
+                           int *ok, const char *where)
+{
+    LdSym *sy;
+    uint32_t base;
+    LdGlobal *gg;
+    *ok = 0;
+    if (sid == 0 || sid > o->nsyms) {
+        fprintf(stderr, "TriRV link: bad symbol id %u%s%s\n", sid,
+                where ? " in " : "", where ? where : "");
+        return 0;
+    }
+    sy = &o->syms[sid - 1];
+    switch (sy->sec) {
+    case 1: base = o->text_base; break;
+    case 2: base = o->ro_base; break;
+    case 3: base = o->data_base; break;
+    case 4: base = o->bss_base; break;
+    case 5: base = o->common_base; break;
+    default:
+        gg = ld_find_global(g, ng, sy->name);
+        if (!gg) {
+            if (sy->bind == 2) { *ok = 1; return 0; }   /* weak -> 0 */
+            fprintf(stderr, "TriRV link: unresolved reference to '%s'%s%s\n",
+                    sy->name, where ? " in " : "", where ? where : "");
+            return 0;
+        }
+        *ok = 1;
+        return gg->addr;
+    }
+    *ok = 1;
+    return base + sy->value;
+}
+
+static int tri_link_objects(char **paths, int np, const char *out)
+{
+    LdObj *objs;
+    int i, ng = 0, capg = 0, ok;
+    LdGlobal *g = NULL;
+    uint32_t pos, text_words, *words;
+    unsigned char *mem;
+    uint32_t data_end, top;
+    int main_found = 0;
+    uint32_t main_addr = 0;
+
+    objs = tcc_mallocz(np * sizeof(LdObj));
+    for (i = 0; i < np; i++)
+        if (tri_ld_read(paths[i], &objs[i])) {
+            ld_tcc_free(objs, np);
+            return 1;
+        }
+
+    /* 文本布局 */
+    text_words = 0;
+    for (i = 0; i < np; i++) {
+        objs[i].text_base = 56 + text_words * 4;
+        text_words += objs[i].nwords;
+    }
+    /* 数据布局：rodata 从 100 起；每个对象段按 9 tryte 对齐 */
+    pos = 100;
+    for (i = 0; i < np; i++) {
+        if (!objs[i].rolen) { objs[i].ro_base = 0; continue; }
+        pos = ld_align9(pos);
+        objs[i].ro_base = pos;
+        pos += objs[i].rolen;
+    }
+    for (i = 0; i < np; i++) {
+        if (!objs[i].datalen) { objs[i].data_base = 0; continue; }
+        pos = ld_align9(pos);
+        objs[i].data_base = pos;
+        pos += objs[i].datalen;
+    }
+    data_end = pos;
+    for (i = 0; i < np; i++) {
+        if (!objs[i].bsslen) { objs[i].bss_base = 0; continue; }
+        pos = ld_align9(pos);
+        objs[i].bss_base = pos;
+        pos += objs[i].bsslen;
+    }
+    for (i = 0; i < np; i++) {
+        if (!objs[i].commonlen) { objs[i].common_base = 0; continue; }
+        pos = ld_align9(pos);
+        objs[i].common_base = pos;
+        pos += objs[i].commonlen;
+    }
+    top = pos;
+    if (top > 262144) {
+        fprintf(stderr, "TriRV link: data top %u exceeds stack base 262144\n", top);
+        ld_tcc_free(objs, np); return 1;
+    }
+
+    words = tcc_mallocz((14 + text_words) * sizeof(uint32_t));
+    mem = tcc_mallocz(262144);
+    for (i = 0; i < np; i++) {
+        uint32_t k;
+        for (k = 0; k < objs[i].nwords; k++)
+            words[14 + (objs[i].text_base - 56) / 4 + k] = objs[i].text[k];
+        for (k = 0; k < objs[i].rolen; k++)
+            mem[objs[i].ro_base + k] = objs[i].ro[k];
+        for (k = 0; k < objs[i].datalen; k++)
+            mem[objs[i].data_base + k] = objs[i].data[k];
+    }
+
+    /* 全局符号表：strong 覆盖 weak，重复 strong 报错 */
+    for (i = 0; i < np; i++) {
+        uint32_t j;
+        for (j = 0; j < objs[i].nsyms; j++) {
+            LdSym *sy = &objs[i].syms[j];
+            LdGlobal *old;
+            uint32_t addr;
+            int ok2;
+            if (sy->sec == 0 || sy->bind == 0) continue;
+            if (sy->sec == 5) {
+                fprintf(stderr, "TriRV link: common symbol '%s' unsupported\n", sy->name);
+                tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1;
+            }
+            addr = ld_resolve(&objs[i], j + 1, NULL, 0, &ok2, NULL);
+            if (!ok2) {
+                tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1;
+            }
+            old = ld_find_global(g, ng, sy->name);
+            if (old) {
+                if (old->bind == 1 && sy->bind == 1) {
+                    fprintf(stderr, "TriRV link: duplicate symbol '%s'\n", sy->name);
+                    tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1;
+                }
+                if (old->bind == 2 && sy->bind == 1) {
+                    old->addr = addr; old->bind = 1; old->sec = sy->sec;
+                    old->obj = &objs[i]; old->sid = j + 1;
+                }
+                continue;
+            }
+            if (ng == capg) {
+                capg = capg ? capg * 2 : 64;
+                g = tcc_realloc(g, capg * sizeof(*g));
+            }
+            g[ng].name = sy->name; g[ng].addr = addr; g[ng].size = sy->size;
+            g[ng].bind = sy->bind; g[ng].sec = sy->sec;
+            g[ng].obj = &objs[i]; g[ng].sid = j + 1;
+            ng++;
+        }
+    }
+
+    /* 文本补丁 */
+    for (i = 0; i < np; i++) {
+        LdObj *o = &objs[i];
+        uint32_t k;
+        for (k = 0; k < o->npatches; k++) {
+            LdPatch *p = &o->patches[k];
+            uint32_t tgt = ld_resolve(o, p->symid, g, ng, &ok, paths[i]);
+            uint32_t site, slot, tslot;
+            if (!ok) { tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1; }
+            tgt += (uint32_t)p->addend;
+            site = o->text_base + p->text_off;
+            if (p->kind == TRI_R_JAL_SLOT) {
+                slot = site / 4;
+                tslot = tgt / 4;
+                words[slot] = TRI_ENC_U(TRI_OP_JAL, (int)(tslot - slot), p->rd);
+            } else if (p->kind == TRI_R_LUI_ABS) {
+                uint32_t hi, lo;
+                if (tgt >= (1u << 20)) {
+                    fprintf(stderr, "TriRV link: symbol address %u beyond VM memory\n", tgt);
+                    tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1;
+                }
+                hi = tgt / 2187; lo = tgt % 2187;
+                if (lo > TRI_IMM7_MAX) { lo -= 2187; hi += 1; }
+                words[site / 4] = TRI_ENC_U(TRI_OP_LUI, hi, p->rd);
+                words[site / 4 + 1] = TRI_ENC_I(TRI_OP_OPIMM, (int)lo, p->rd, 0, p->rd);
+            }
+        }
+    }
+
+    /* 数据重定位 */
+    for (i = 0; i < np; i++) {
+        LdObj *o = &objs[i];
+        uint32_t k;
+        for (k = 0; k < o->nrels; k++) {
+            LdRel *r = &o->rels[k];
+            uint32_t tgt, addr, v;
+            int j;
+            if (r->type != R_DATA_PTR && r->type != R_DATA_32) continue;
+            tgt = ld_resolve(o, r->symid, g, ng, &ok, paths[i]);
+            if (!ok) { tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1; }
+            tgt += (uint32_t)r->addend;
+            addr = (r->sec == 2 ? o->ro_base : o->data_base) + r->off;
+            if (addr + 9 > 262144) {
+                fprintf(stderr, "TriRV link: data reloc out of range\n");
+                tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1;
+            }
+            v = tgt;
+            for (j = 0; j < 9; j++) {
+                mem[addr + j] = (unsigned char)(v % 243);
+                v /= 243;
+            }
+        }
+    }
+
+    /* main */
+    {
+        LdGlobal *mg = ld_find_global(g, ng, "main");
+        if (!mg || mg->sec != 1) {
+            fprintf(stderr, "TriRV link: no 'main' text symbol\n");
+            tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1;
+        }
+        main_addr = mg->addr;
+        main_found = 1;
+    }
+    if (!main_found) { tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1; }
+
+    /* 前置 14 槽：_start + __tri_syscall（与 tri_build_image 同编码） */
+    words[0] = TRI_ENC_I(TRI_OP_LOAD, 0, 0, 2, 10);
+    words[1] = TRI_ENC_I(TRI_OP_LOAD, 9, 0, 2, 11);
+    words[2] = TRI_ENC_U(TRI_OP_JAL, (int)(main_addr / 4 - 2), 1);
+    words[3] = TRI_ENC_I(TRI_OP_OPIMM, 93, 0, 0, 17);
+    words[4] = TRI_ENC_I(TRI_OP_SYSTEM, 0, 0, 0, 0);
+    words[5]  = TRI_ENC_I(TRI_OP_OPIMM, 0, 10, 0, 17);
+    words[6]  = TRI_ENC_I(TRI_OP_OPIMM, 0, 11, 0, 10);
+    words[7]  = TRI_ENC_I(TRI_OP_OPIMM, 0, 12, 0, 11);
+    words[8]  = TRI_ENC_I(TRI_OP_OPIMM, 0, 13, 0, 12);
+    words[9]  = TRI_ENC_I(TRI_OP_OPIMM, 0, 14, 0, 13);
+    words[10] = TRI_ENC_I(TRI_OP_OPIMM, 0, 15, 0, 14);
+    words[11] = TRI_ENC_I(TRI_OP_OPIMM, 0, 16, 0, 15);
+    words[12] = TRI_ENC_I(TRI_OP_SYSTEM, 0, 0, 0, 0);
+    words[13] = TRI_ENC_I(TRI_OP_JALR, 0, 1, 0, 0);
+
+    {
+        FILE *f = fopen(out, "wb");
+        uint32_t nseg = data_end > 100 ? 1 : 0;
+        if (!f) {
+            fprintf(stderr, "TriRV link: cannot write %s\n", out);
+            tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1;
+        }
+        fwrite("TRV1", 1, 4, f);
+        tri_write_le32(f, 1);
+        tri_write_le32(f, 14 + text_words);
+        tri_write_le32(f, nseg);
+        for (i = 0; i < (int)(14 + text_words); i++)
+            tri_write_le32(f, words[i]);
+        if (nseg) {
+            tri_write_le32(f, 100);
+            tri_write_le32(f, data_end - 100);
+            fwrite(mem + 100, 1, data_end - 100, f);
+        }
+        fclose(f);
+    }
+    tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np);
+    return 0;
+}
+
+ST_FUNC int tri_link_driver(int argc, char **argv)
+{
+    char **files = tcc_mallocz((argc ? argc : 1) * sizeof(char *));
+    const char *out = "a.trv";
+    int i, nf = 0, has_obj = 0, has_c = 0;
+    int rc;
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        int L;
+        if (!strcmp(a, "-o")) {
+            if (++i < argc) out = argv[i];
+            continue;
+        }
+        if (a[0] == '-') continue;
+        L = (int)strlen(a);
+        if (L > 5 && !strcmp(a + L - 5, ".trvo")) {
+            files[nf++] = argv[i];
+            has_obj = 1;
+        } else {
+            has_c = 1;
+        }
+    }
+    if (!has_obj || has_c) { tcc_free(files); return -1; }
+    rc = tri_link_objects(files, nf, out);
+    tcc_free(files);
+    return rc;
 }
 
 #endif /* !TARGET_DEFS_ONLY */
