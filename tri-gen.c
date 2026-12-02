@@ -615,6 +615,20 @@ static tri_u128 tri_tf45_int(int64_t val)
 
 ST_FUNC tri_u128 tri_tf45_raw(double v)
 {
+#ifdef __TRIRV__
+    /* guest 的 double 就是 TF45 raw（9 tryte）：编码恒等，直接返回。
+     * 不再做任何浮点归一化/舍入，因此编码器自身不依赖 3.0/0.5 等
+     * 浮点常量，彻底断开“常量池跨代漂移”的反馈环。 */
+    union { double d; unsigned long u; } bits;
+    unsigned long p64 = 1;
+    int i;
+    bits.d = v;
+    for (i = 0; i < 64; i++)
+        p64 *= 2;                       /* 2^64 < 3^45，单字精确 */
+    return tri_u128_make((uint64_t)(bits.u / p64),
+                         (uint64_t)(bits.u % p64));
+#else
+
     tri_u128 base = tri_u128_mul(tri_u128_from_u64((uint64_t)TRI_TF_MAX_EXP),
                                  TRI_TF_P_MANT);
     long double lim;
@@ -658,6 +672,7 @@ ST_FUNC tri_u128 tri_tf45_raw(double v)
                                       TRI_TF_P_MANT)),
             tri_u128_from_u64(M));
     }
+#endif
 }
 
 /* 浮点常量 → rodata 9 tryte（base-243），返回 elf 符号索引（LUI 补丁用） */
