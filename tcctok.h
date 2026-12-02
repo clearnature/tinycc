@@ -20,7 +20,6 @@
      DEF(TOK_STATIC, "static")
      DEF(TOK_UNSIGNED, "unsigned")
      DEF(TOK__Atomic, "_Atomic")
-     DEF(TOK_OPTIONAL, "_Optional")
      DEF(TOK_CONST1, "const")
      DEF(TOK_CONST2, "__const") /* gcc keyword */
      DEF(TOK_CONST3, "__const__") /* gcc keyword */
@@ -68,6 +67,8 @@
      DEF(TOK_TYPEOF1, "typeof")
      DEF(TOK_TYPEOF2, "__typeof")
      DEF(TOK_TYPEOF3, "__typeof__")
+     DEF(TOK_TYPEOF_UNQUAL1, "typeof_unqual")
+     DEF(TOK_TYPEOF_UNQUAL2, "__typeof_unqual__")
      DEF(TOK_LABEL, "__label__")
 
 /*********************************************************************/

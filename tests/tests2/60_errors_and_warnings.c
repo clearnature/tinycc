@@ -679,25 +679,6 @@ void test(void)
     (1 ? vap : cap)[0][0][0] = 4;
 }
 
-#elif defined test_restrict_scalar
-
-restrict int object;
-
-#elif defined test_restrict_function_pointer
-
-int (*restrict function_pointer)(void);
-
-#elif defined test_discarded_restrict
-
-typedef int *restrict restricted_pointer;
-
-restricted_pointer *source;
-int **destination;
-
-void test(void)
-{
-    destination = source;
-}
 #elif defined test_ptr_to_double
 
 int main(void)
@@ -722,4 +703,17 @@ int main(void)
 {
     return (int)f(main);
 }
+
+#elif defined test_const_vla_typedef
+void f(int n)
+{
+    typedef int Row[n];
+    const Row row;
+    row[0] = 1; /* warn */
+}
+
+#elif defined test_typeof_unqual_bitfield
+
+struct { unsigned int b : 1; } s;
+typeof_unqual(s.b) b; /* error */
 #endif

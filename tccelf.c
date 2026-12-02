@@ -1839,10 +1839,7 @@ ST_FUNC void tcc_add_runtime(TCCState *s1)
 
 #ifdef CONFIG_TCC_BCHECK
         if (s1->do_bounds_check && s1->output_type != TCC_OUTPUT_DLL) {
-	    if (s1->output_type == TCC_OUTPUT_MEMORY)
-                tcc_add_support(s1, "bcheck_run.o");
-	    else
-                tcc_add_support(s1, "bcheck.o");
+            tcc_add_support(s1, "bcheck.o");
 # if !(TARGETOS_OpenBSD || TARGETOS_NetBSD)
             tcc_add_library(s1, "dl");
 # endif
@@ -1873,10 +1870,8 @@ ST_FUNC void tcc_add_runtime(TCCState *s1)
 #if defined TCC_TARGET_ARM && TARGETOS_FreeBSD
         tcc_add_library(s1, "gcc_s"); // unwind code
 #endif
-        if (TCC_LIBTCC1[0]) {
+        if (TCC_LIBTCC1[0])
             tcc_add_support(s1, TCC_LIBTCC1);
-            tcc_add_library(s1, "c");
-        }
 #ifndef TCC_TARGET_MACHO
         if (s1->output_type != TCC_OUTPUT_MEMORY)
             tccelf_add_crtend(s1);
@@ -2303,6 +2298,8 @@ static int sort_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
                 k = 0x21;
         } else if (s->sh_flags & SHF_EXECINSTR) {
             k = 0x60;
+            if (s1->static_link)
+                k = 0x30; /* .text first (for i386 linux kernel) */
         /* RELRO sections --> */
         } else if (s->sh_flags & SHF_TLS) {
             if (s->sh_addralign > tls_align)
@@ -2332,7 +2329,7 @@ static int sort_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         }
         k += j;
         /* make our standard sections come last to have _etext/_edata correct values */
-        if (s->sh_num <= bss_section->sh_num)
+        if (s->sh_num <= bss_section->sh_num && !s1->static_link)
             ++k;
         /* make RELRO section writable */
         if ((k & 0xfff0) == 0x140)
@@ -2415,7 +2412,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
     Section *s;
     addr_t addr, tmp, align, s_align, base;
     ElfW(Phdr) *ph = NULL, *ph2;
-    int i, f, n, phnum, phfill;
+    int i, f, n, phnum, phfill, execstack = 0;
     int file_offset;
 
     /* compute number of program headers */
@@ -2434,6 +2431,8 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         d->ehfr = phnum++;
     if (d->relro)
         d->relro = phnum++;
+    if (s1->seen_execstack)
+        execstack = phnum++;
     d->phnum = phnum;
     d->phdr = tcc_mallocz(phnum * sizeof(ElfW(Phdr)));
 
@@ -2550,6 +2549,11 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         fill_phdr(&d->phdr[d->ehfr], PT_GNU_EH_FRAME, eh_frame_hdr_section);
     if (d->interp)
         fill_phdr(&d->phdr[1], PT_INTERP, d->interp);
+    if (execstack) {
+        ph = fill_phdr(&d->phdr[execstack], PT_GNU_STACK, NULL);
+        ph->p_flags = PF_R | PF_W | (s1->seen_execstack & SHF_EXECINSTR ? PF_X : 0);
+        ph->p_align = 16;
+    }
     if (phfill) {
         ph = &d->phdr[0];
         ph->p_offset = sizeof(ElfW(Ehdr));
@@ -3402,6 +3406,7 @@ invalid:
                 && strcmp (s->name, ".eh_frame")
                 /* some crt1.o seem to have two ".note.GNU-stack" (SHT_NOTE & SHT_PROGBITS) */
                 && strcmp (s->name, ".note.GNU-stack")
+                && (sh->sh_type != SHT_NOBITS || s->sh_type != SHT_PROGBITS)
                 ) {
                 tcc_error_noabort("section type conflict: %s %02x <> %02x", s->name, sh->sh_type, s->sh_type);
                 goto the_end;
@@ -3444,6 +3449,9 @@ invalid:
             ptr = s->data + offset;
             full_read(fd, ptr, size);
         }
+        if (!strcmp(sh_name, ".note.GNU-stack"))
+            s1->seen_execstack |=
+                SHF_ALLOC | (s->sh_flags & (SHF_WRITE|SHF_EXECINSTR));
 #if defined TCC_TARGET_ARM || defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64
         /* align code sections to instruction lenght */
         /* This is needed if we compile a c file after this */
