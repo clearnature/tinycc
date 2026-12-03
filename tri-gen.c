@@ -211,7 +211,11 @@ static void TRI_SEQZ_NOT(unsigned rd) { o(TRI_ENC_I(TRI_OP_OPIMM, 1, rd, 5, rd))
 static void TRI_SNEZ(unsigned rd)     { o(TRI_ENC_R(TRI_SLTU_OP, TRI_SLTU_FUNCT2, rd, 0, TRI_SLTU_FUNCT, rd)); }
 
 /* ---- 符号地址补丁表（类型在 tri-isa.h；LUI 绝对/ JAL 槽偏移） ---- */
-/* 定义（tentative）：见 tri-isa.h 声明 */
+#if !ONE_SOURCE
+/* ONE_SOURCE=0：tri-isa.h 只给 extern 声明，真正定义落在本 TU。 */
+struct tri_patch *TRI_PATCHES;
+int NTP;
+#endif
 
 ST_FUNC void tri_add_patch(int kind, int text_off, Sym *sym, int addend, unsigned rd)
 {

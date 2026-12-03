@@ -1078,6 +1078,12 @@ static uint32_t ld_resolve(LdObj *o, uint32_t sid, LdGlobal *g, int ng,
         gg = ld_find_global(g, ng, sy->name);
         if (!gg) {
             if (sy->bind == 2) { *ok = 1; return 0; }   /* weak -> 0 */
+            /* 链接器内建 __tri_syscall：与 tri_sym_final 白名单同口径，
+             * 前置块槽 5 绝对地址（tryte 20）。 */
+            if (!strcmp(sy->name, "__tri_syscall")) {
+                *ok = 1;
+                return TRI_SYSCALL_SLOT * 4;
+            }
             fprintf(stderr, "TriRV link: unresolved reference to '%s'%s%s\n",
                     sy->name, where ? " in " : "", where ? where : "");
             return 0;

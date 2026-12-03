@@ -501,9 +501,16 @@ enum { TRI_FMT_R=0, TRI_FMT_I, TRI_FMT_S, TRI_FMT_B, TRI_FMT_U, TRI_FMT_J };
  * 其 TU 结束后被回收——存 Sym* 到 writer 期是悬垂指针（垃圾 c 实证）。 */
 enum { TRI_R_LUI_ABS = 1, TRI_R_JAL_SLOT = 2 };
 struct tri_patch { int text_off; int kind; const char *name; int elf_idx; int addend; unsigned rd; };
-/* 声明：ST_DATA 宏按 ONE_SOURCE 自动切 static/extern；定义在 tri-gen.c
-   （C tentative definition 规则下 `ST_DATA int NTP;` 即定义） */
+/* 声明：ONE_SOURCE=1 时为 static 定义；ONE_SOURCE=0 时 extern，
+   真正定义落在 tri-gen.c（tentative def + -fno-common → bss）。 */
+#if ONE_SOURCE
 ST_DATA struct tri_patch *TRI_PATCHES;
 ST_DATA int NTP;
+#else
+extern struct tri_patch *TRI_PATCHES;
+extern int NTP;
+extern unsigned int *tri_text_words;
+extern int tri_text_n, tri_text_cap;
+#endif
 
 #endif /* TRI_ISA_H */
