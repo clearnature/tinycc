@@ -532,6 +532,7 @@ typedef struct SValue {
 /* symbol attributes（P6/T6b：不用位域，TriRV 方言无位域） */
 struct SymAttr {
     unsigned aligned;      /* alignment as log2+1 (0 == unspecified) */
+    unsigned aligned_bytes; /* raw alignment bytes (TriRV supports 9/3^k) */
     unsigned packed;
     unsigned weak;
     unsigned visibility;
@@ -545,6 +546,13 @@ struct SymAttr {
                               __attribute__((aligned)), which matters because only
                               the specifier form may not weaken the alignment */
 };
+/* 对齐读取：优先原始字节值（可表示 9 等非 2^k），否则旧 log2+1。 */
+static inline int sym_align_bytes(const struct SymAttr *a)
+{
+    if (a->aligned_bytes)
+        return (int)a->aligned_bytes;
+    return a->aligned ? 1 << (a->aligned - 1) : 0;
+}
 
 /* function attributes or temporary attributes for parsing */
 struct FuncAttr {
@@ -556,6 +564,7 @@ struct FuncAttr {
     unsigned func_args;      /* PE __stdcall args */
     unsigned func_alwinl;    /* always_inline */
     unsigned func_nodiscard; /* [[nodiscard]] / attribute((warn_unused_result)) */
+    unsigned func_trirv_native; /* __attribute__((trirv_native))：函数体原生三值方言 */
     unsigned xxxx;
 };
 

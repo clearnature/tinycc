@@ -64,13 +64,26 @@ static addr_t tri_get_section_base(TCCState *s1, Section *sec)
            数据回填与 JAL 补丁各自散落 +20，TRI_R_LUI_ABS 分支漏加
            （&f 探针 exit=0，f 终址应 20）。 */
         if (text_section) text_section->sh_addr = TRI_TEXT_BASE;
-        if (TRI_SEC_RODATA) { TRI_SEC_RODATA->sh_addr = pos; pos += TRI_SEC_RODATA->data_offset; }
-        pos = (pos + 8) / 9 * 9;
-        if (TRI_SEC_DATA)   { TRI_SEC_DATA->sh_addr   = pos; pos += TRI_SEC_DATA->data_offset; }
-        pos = (pos + 8) / 9 * 9;
-        if (TRI_SEC_BSS)    { TRI_SEC_BSS->sh_addr    = pos; pos += TRI_SEC_BSS->data_offset; }
-        pos = (pos + 8) / 9 * 9;
-        if (TRI_SEC_COMMON) { TRI_SEC_COMMON->sh_addr = pos; pos += TRI_SEC_COMMON->data_offset; }
+        /* 段基址按 section_add 维护的 sh_addralign 对齐；默认 9，
+           _Alignas 可抬高到 8/16 的 lcm（如 int alignas16 ->144）。
+           旧实现只做 9 对齐，全局符号的绝对地址不满足更高对齐。 */
+#define TRI_SEC_ALIGN_UP(x, a) ((((x) + ((a) < 1 ? 1 : (a)) - 1) / ((a) < 1 ? 1 : (a))) * ((a) < 1 ? 1 : (a)))
+        if (TRI_SEC_RODATA) {
+            pos = TRI_SEC_ALIGN_UP(pos, TRI_SEC_RODATA->sh_addralign);
+            TRI_SEC_RODATA->sh_addr = pos; pos += TRI_SEC_RODATA->data_offset;
+        }
+        if (TRI_SEC_DATA) {
+            pos = TRI_SEC_ALIGN_UP(pos, TRI_SEC_DATA->sh_addralign);
+            TRI_SEC_DATA->sh_addr = pos; pos += TRI_SEC_DATA->data_offset;
+        }
+        if (TRI_SEC_BSS) {
+            pos = TRI_SEC_ALIGN_UP(pos, TRI_SEC_BSS->sh_addralign);
+            TRI_SEC_BSS->sh_addr = pos; pos += TRI_SEC_BSS->data_offset;
+        }
+        if (TRI_SEC_COMMON) {
+            pos = TRI_SEC_ALIGN_UP(pos, TRI_SEC_COMMON->sh_addralign);
+            TRI_SEC_COMMON->sh_addr = pos; pos += TRI_SEC_COMMON->data_offset;
+        }
         /* 全局/字符串数据必须落在栈基址 262144 之下（向上栈从该址起）；
            与 trirv_cc 的 256K 数据区口径一致。曾允许 300K 全局，
            与 main 帧保存槽静默重叠。 */
@@ -725,6 +738,10 @@ static int tri_write_object(TCCState *s1, const char *filename)
     uint32_t dalen = da ? da->data_offset : 0;
     uint32_t blen = bs ? bs->data_offset : 0;
     uint32_t clen = co ? co->data_offset : 0;
+    uint32_t roa = ro ? (uint32_t)ro->sh_addralign : 1;
+    uint32_t daa = da ? (uint32_t)da->sh_addralign : 1;
+    uint32_t bsa = bs ? (uint32_t)bs->sh_addralign : 1;
+    uint32_t coa = co ? (uint32_t)co->sh_addralign : 1;
     TriObjCtx c;
     int i, nsyms;
     ElfW(Sym) *syms;
@@ -800,7 +817,7 @@ static int tri_write_object(TCCState *s1, const char *filename)
         return -1;
     }
     fwrite(TRI_OBJ_MAGIC, 1, 8, f);
-    tri_obj_wr32(f, 1);             /* version */
+    tri_obj_wr32(f, 2);             /* version 2: section align fields */
     tri_obj_wr32(f, (uint32_t)nwords);
     for (i = 0; i < nwords; i++)
         tri_obj_wr32(f, tri_text_words[i]);
@@ -810,6 +827,10 @@ static int tri_write_object(TCCState *s1, const char *filename)
     if (dalen) fwrite(da->data, 1, dalen, f);
     tri_obj_wr32(f, blen);
     tri_obj_wr32(f, clen);
+    tri_obj_wr32(f, roa);
+    tri_obj_wr32(f, daa);
+    tri_obj_wr32(f, bsa);
+    tri_obj_wr32(f, coa);
 
     tri_obj_wr32(f, (uint32_t)c.nsym);
     for (i = 0; i < c.nsym; i++) {
@@ -914,6 +935,7 @@ typedef struct {
     uint32_t nwords;
     unsigned char *ro, *data;
     uint32_t rolen, datalen, bsslen, commonlen;
+    uint32_t roalign, dataalign, bssalign, commonalign; /* TRVOBJ v2 */
     LdSym *syms;
     uint32_t nsyms;
     LdPatch *patches;
@@ -989,7 +1011,7 @@ static int tri_ld_read(const char *path, LdObj *o)
         fprintf(stderr, "TriRV link: %s is not TRVOBJ\n", path);
         fclose(f); return -1;
     }
-    if (ld_u32(f, &ver) || ver != 1) {
+    if (ld_u32(f, &ver) || ver != 2) {
         fprintf(stderr, "TriRV link: %s bad version\n", path);
         fclose(f); return -1;
     }
@@ -1004,6 +1026,12 @@ static int tri_ld_read(const char *path, LdObj *o)
     o->data = tcc_malloc(o->datalen ? o->datalen : 1);
     if (ld_bytes(f, o->data, o->datalen)) goto bad;
     if (ld_u32(f, &o->bsslen) || ld_u32(f, &o->commonlen)) goto bad;
+    if (ld_u32(f, &o->roalign) || ld_u32(f, &o->dataalign) ||
+        ld_u32(f, &o->bssalign) || ld_u32(f, &o->commonalign)) goto bad;
+    if (!o->roalign) o->roalign = 1;
+    if (!o->dataalign) o->dataalign = 1;
+    if (!o->bssalign) o->bssalign = 1;
+    if (!o->commonalign) o->commonalign = 1;
     if (ld_u32(f, &o->nsyms) || o->nsyms > (1u << 22)) goto bad;
     o->syms = tcc_mallocz((o->nsyms ? o->nsyms : 1) * sizeof(LdSym));
     for (i = 0; i < o->nsyms; i++) {
@@ -1046,6 +1074,10 @@ bad:
 }
 
 static uint32_t ld_align9(uint32_t x) { return (x + 8) / 9 * 9; }
+static uint32_t ld_align(uint32_t x, uint32_t a) {
+    if (a < 1) a = 1;
+    return (x + a - 1) / a * a;
+}
 
 static LdGlobal *ld_find_global(LdGlobal *g, int n, const char *name)
 {
@@ -1123,26 +1155,26 @@ static int tri_link_objects(char **paths, int np, const char *out)
     pos = 100;
     for (i = 0; i < np; i++) {
         if (!objs[i].rolen) { objs[i].ro_base = 0; continue; }
-        pos = ld_align9(pos);
+        pos = ld_align(pos, objs[i].roalign);
         objs[i].ro_base = pos;
         pos += objs[i].rolen;
     }
     for (i = 0; i < np; i++) {
         if (!objs[i].datalen) { objs[i].data_base = 0; continue; }
-        pos = ld_align9(pos);
+        pos = ld_align(pos, objs[i].dataalign);
         objs[i].data_base = pos;
         pos += objs[i].datalen;
     }
     data_end = pos;
     for (i = 0; i < np; i++) {
         if (!objs[i].bsslen) { objs[i].bss_base = 0; continue; }
-        pos = ld_align9(pos);
+        pos = ld_align(pos, objs[i].bssalign);
         objs[i].bss_base = pos;
         pos += objs[i].bsslen;
     }
     for (i = 0; i < np; i++) {
         if (!objs[i].commonlen) { objs[i].common_base = 0; continue; }
-        pos = ld_align9(pos);
+        pos = ld_align(pos, objs[i].commonalign);
         objs[i].common_base = pos;
         pos += objs[i].commonlen;
     }

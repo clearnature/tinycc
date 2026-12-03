@@ -63,6 +63,7 @@
      DEF(TOK_TRITINT, "_TritInt")   /* P5：显式三进制字段类型 */
      DEF(TOK_BININT, "_BinInt")     /* B1.1：显式二进制值类型 */
      DEF(TOK_BINCHAR, "_BinChar")   /* B2.0：8-bit byte 容器（2 tryte） */
+     DEF(TOK_TRIRV_NATIVE, "trirv_native") /* 函数级三值方言属性 */
      DEF(TOK_builtin_tri_lit, "__builtin_tri_lit")
 #endif
      DEF(TOK_STRUCT, "struct")

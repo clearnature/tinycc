@@ -24,6 +24,12 @@
 #ifdef TCC_TARGET_TRIRV
 #define TRI_ALIGN_UP(c, a)   ((((c) + (a) - 1) / (a)) * (a))
 #define TRI_ALIGN_DOWN(c, a) ((c) - ((((c) % (a)) + (a)) % (a)))
+static int tri_lcm(int a, int b)
+{
+    int x = a, y = b;
+    while (y) { int t = x % y; x = y; y = t; }
+    return a / x * b;
+}
 #endif
 
 #define USING_GLOBALS
@@ -1258,8 +1264,10 @@ ST_FUNC void vpush_helper_name(const char *name)
 /* Merge symbol attributes.  */
 static void merge_symattr(struct SymAttr *sa, struct SymAttr *sa1)
 {
-    if (sa1->aligned && !sa->aligned) {
+    if ((sa1->aligned || sa1->aligned_bytes)
+        && !(sa->aligned || sa->aligned_bytes)) {
       sa->aligned = sa1->aligned;
+      sa->aligned_bytes = sa1->aligned_bytes;
       sa->alignas_spec = sa1->alignas_spec;
     }
     sa->packed |= sa1->packed;
@@ -1297,6 +1305,8 @@ static void merge_funcattr(struct FuncAttr *fa, struct FuncAttr *fa1)
       fa->func_nodiscard = 1;
     if (fa1->func_alwinl)
       fa->func_alwinl = 1;
+    if (fa1->func_trirv_native)
+      fa->func_trirv_native = 1;
 }
 
 /* Merge attributes.  */
@@ -4935,6 +4945,9 @@ static const struct { const char *name; int tok; } gnu_attribute_names[] = {
     { "visibility",    TOK_VISIBILITY1 },
     { "cleanup",       TOK_CLEANUP1 },
     { "constructor",   TOK_CONSTRUCTOR1 },
+#ifdef TCC_TARGET_TRIRV
+    { "trirv_native",  TOK_TRIRV_NATIVE },
+#endif
     { "destructor",    TOK_DESTRUCTOR1 },
     { "noreturn",      TOK_NORETURN1 },
     { "mode",          TOK_MODE },
@@ -5073,6 +5086,11 @@ static void parse_one_gnu_attribute(int t, AttributeDef *ad)
         case TOK_CONSTRUCTOR2:
             ad->f.func_ctor = 1;
             break;
+#ifdef TCC_TARGET_TRIRV
+        case TOK_TRIRV_NATIVE:
+            ad->f.func_trirv_native = 1;
+            break;
+#endif
         case TOK_DESTRUCTOR1:
         case TOK_DESTRUCTOR2:
             ad->f.func_dtor = 1;
@@ -5360,6 +5378,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
     int pcc = !tcc_state->ms_bitfields;
     int pragma_pack = *tcc_state->pack_stack_ptr;
     int has_t2 = 0;   /* 结构体含 __tint2 成员（2026-11-23 C2 方案 A：4-对齐布局档） */
+    int natural_align;
     Sym *f;
 
     maxalign = 1;
@@ -5377,7 +5396,8 @@ static void struct_layout(CType *type, AttributeDef *ad)
         else
             bit_size = -1;
         size = type_size(&f->type, &align);
-        a = f->a.aligned ? 1 << (f->a.aligned - 1) : 0;
+        natural_align = align;
+        a = sym_align_bytes(&f->a);
         packed = 0;
         if ((f->type.t & VT_TINT2) && !IS_TRITN(f->type.t))
             has_t2 = 1;
@@ -5407,9 +5427,17 @@ static void struct_layout(CType *type, AttributeDef *ad)
                     a = 0;
             }
         }
-        /* some individual align was specified */
+        /* TriRV 默认成员起始 9 对齐；显式 alignas 用 lcm 保留
+           自然/ABI 对齐并满足请求（如 char _Alignas(8) -> 72）。 */
+#ifdef TCC_TARGET_TRIRV
+        {
+            int base = ((f->type.t & VT_TINT2) && !IS_TRITN(f->type.t)) ? 4 : 9;
+            align = a ? tri_lcm(base, a) : base;
+        }
+#else
         if (a)
             align = a;
+#endif
 
         if (type->ref->type.t == VT_UNION) {
 	    if (pcc && bit_size >= 0)
@@ -5424,10 +5452,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
 #ifdef TCC_TARGET_TRIRV
 	    /* __tint2（2026-11-23 C2 方案 A）：新档 4-tryte 按自身 4-对齐布局
 	       （无历史结构体包袱）；其余成员仍一律 9-对齐（ABI §6）。 */
-	    if ((f->type.t & VT_TINT2) && !IS_TRITN(f->type.t))
-	      c = TRI_ALIGN_UP(c, align);
-	    else
-	      c = TRI_ALIGN_UP(c, 9);            /* ABI §6：成员起始一律 9-对齐 */
+	    c = TRI_ALIGN_UP(c, align);          /* 默认 9；alignas 时为 lcm */
 #else
 	    c = (c + align - 1) & -align;
 #endif
@@ -5483,7 +5508,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
                     || (bit_size > 0) == (bt != prevbt)
                     ) {
 	#ifdef TCC_TARGET_TRIRV
-	    c = TRI_ALIGN_UP(c, 9);            /* ABI §6：成员起始一律 9-对齐 */
+	    c = TRI_ALIGN_UP(c, align);
 #else
 	    c = (c + align - 1) & -align;
 #endif
@@ -5510,8 +5535,14 @@ static void struct_layout(CType *type, AttributeDef *ad)
 		        | (bit_pos << VT_STRUCT_SHIFT);
 	    bit_pos += bit_size;
 	}
-	if (align > maxalign)
-	    maxalign = align;
+	{
+	    /* maxalign 是结构体自然对齐贡献：普通 char 仍 1，
+	       __tint2 4；alignas 用 lcm 抬高。不能用成员放置对齐 9，
+	       否则 struct{char;__tint2} 的 sizeof 从 8 变 9。 */
+	    int contrib = a ? tri_lcm(natural_align, a) : natural_align;
+	    if (contrib > maxalign)
+	        maxalign = contrib;
+	}
 
 #ifdef BF_DEBUG
 	printf("set field %s offset %-2d size %-2d align %-2d",
@@ -5533,9 +5564,11 @@ static void struct_layout(CType *type, AttributeDef *ad)
         c += (bit_pos + 7) >> 3;
 
     /* store size and alignment */
-    a = bt = ad->a.aligned ? 1 << (ad->a.aligned - 1) : 1;
+    a = bt = sym_align_bytes(&ad->a);
     if (a < maxalign)
         a = maxalign;
+    if (!a)
+        a = 1;
     type->ref->r = a;
     if (pragma_pack && pragma_pack < maxalign && 0 == pcc) {
         /* can happen if individual align for some member was given.  In
@@ -5545,9 +5578,8 @@ static void struct_layout(CType *type, AttributeDef *ad)
             a = bt;
     }
 #ifdef TCC_TARGET_TRIRV
-    /* 尺寸 9-圆整（trirv_cc struct_def 同款）；含 __tint2 成员的结构体按自身
-       maxalign 圆整（新档 4-对齐，无历史布局） */
-    c = TRI_ALIGN_UP(c, has_t2 ? maxalign : 9);
+    /* 尺寸按最终对齐圆整；默认 maxalign=9，__tint2 为 4，alignas 可更高。 */
+    c = TRI_ALIGN_UP(c, a);
 #else
     c = (c + a - 1) & -a;
 #endif
@@ -6114,17 +6146,22 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
               memset(&ad1, 0, sizeof(AttributeDef));
               if (parse_btype(&type1, &ad1, 0)) {
                   type_decl(&type1, &ad1, &n, TYPE_ABSTRACT);
-                  if (ad1.a.aligned)
-                    n = 1 << (ad1.a.aligned - 1);
+                  if (ad1.a.aligned || ad1.a.aligned_bytes)
+                    n = sym_align_bytes(&ad1.a);
                   else
                     type_size(&type1, &n);
               } else {
                   n = expr_const();
-                  if (n < 0 || (n & (n - 1)) != 0)
+                  if (n <= 0)
+                    tcc_error("alignment must be positive");
+#ifndef TCC_TARGET_TRIRV
+                  if ((n & (n - 1)) != 0)
                     tcc_error("alignment must be a positive power of two");
+#endif
               }
               skip(')');
-              ad->a.aligned = exact_log2p1(n);
+              ad->a.aligned_bytes = n;
+              ad->a.aligned = (n & (n - 1)) == 0 ? exact_log2p1(n) : 0;
               ad->a.alignas_spec = 1;
             }
             continue;
@@ -7601,8 +7638,8 @@ ST_FUNC void unary(void)
             s = NULL;
             if (vtop[1].r & VT_SYM)
                 s = vtop[1].sym; /* hack: accessing previous vtop */
-            if (s && s->a.aligned)
-                align = 1 << (s->a.aligned - 1);
+            if (s && (s->a.aligned || s->a.aligned_bytes))
+                align = sym_align_bytes(&s->a);
             vpushs(align);
         }
         break;
@@ -10459,7 +10496,7 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
     int size1, align1;
     Sym *s, *f;
     Sym indexsym;
-    CType *t1;
+    CType *t1 = NULL;   /* struct 初值走 goto do_init_list，t1 未被赋值 */
 
     /* generate line number info */
     if (debug_modes && !(flags & DIF_SIZE_ONLY) && !p->sec)
@@ -10805,15 +10842,15 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
     }
 
     /* take into account specified alignment if bigger */
-    if (ad->a.aligned) {
-	int speca = 1 << (ad->a.aligned - 1);
+    if (ad->a.aligned || ad->a.aligned_bytes) {
+	int speca = sym_align_bytes(&ad->a);
         /* C23 6.7.5: an alignas specifier may not weaken the alignment of the
            object.  The attribute form is exempt, as it is in gcc. */
         if (ad->a.alignas_spec && speca < align && v)
             tcc_error("'_Alignas' specifiers cannot reduce alignment of '%s'",
                       get_tok_str(v, NULL));
         if (speca > align)
-            align = speca;
+            align = tri_lcm(align, speca);
     } else if (ad->a.packed) {
         align = 1;
     }
@@ -11056,6 +11093,13 @@ static void sym_push_params(Sym *ref)
 static void gen_function(Sym *sym)
 {
     struct scope f = { 0 };
+    int saved_tri_binary_int = tri_binary_int;
+
+    /* 函数级方言：trirv_native 让本函数体内新声明的 int 按原生
+       45-trit 语义解析/生成，不污染调用者或后续函数。 */
+    if ((sym->type.ref && sym->type.ref->f.func_trirv_native)
+        || sym->f.func_trirv_native)
+        tri_binary_int = 0;
 
     cur_scope = root_scope = &f;
     nocode_wanted = 0;
@@ -11125,6 +11169,7 @@ static void gen_function(Sym *sym)
     func_ind = -1;
     nocode_wanted = DATA_ONLY_WANTED;
     check_vstack();
+    tri_binary_int = saved_tri_binary_int;
 
     /* do this after funcend debug info */
     next();

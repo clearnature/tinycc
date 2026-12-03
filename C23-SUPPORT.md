@@ -265,3 +265,17 @@ tcc 的 `tests2` 已经具备本文需要的一切：
 7. **T6.1–T6.11** — 完成（一致性扫描补漏，见 §6.3）。
 
 T0+T1+T2 之后的实际效果就是原先预期的那句话：现代头文件与 `nullptr`/`[[attr]]`/`bool`/`static_assert`/`typeof_unqual`/数字分隔符风格的真实代码基本可编，且**任何编不过的情况都会明确报错**。逐项状态与提交哈希见 `C23-TASKS.md`。
+
+
+## 9. TriRV 目标集边界（2026-12-03）
+
+本 fork 的 **TriRV 目标**不是通用宿主后端：
+
+- `_BitInt(N)` 在 `tccgen.c` 的 `TCC_TARGET_TRIRV` 路径**全部明确拒绝**
+  （包括 N≤64）。C23 `_BitInt` 是二进制位宽语义，TriRV 的 45-trit 容器
+  没有对应 `sizeof`/提升/ABI；`_TritInt(N)` 是三进制 mod 3^N，不能冒充。
+  因此 TriRV 的 C23 目标集**不含 `_BitInt`**；负例由
+  `tests/corpus/c11_c23/91_reject_bitint65.c` 锁定。若未来要求支持，
+  按本文 T4 的新类型模型任务执行，不在当前目标集内静默降级。
+- `_Alignas` 现在支持 TriRV 的非 2^k 对齐（原始字节 + lcm）；默认成员
+  仍 9 对齐。`_BitInt` 与 VLA、位域、`_Complex` 一样属于明确边界。

@@ -320,7 +320,13 @@ ST_FUNC size_t section_add(Section *sec, addr_t size, int align)
 {
     size_t offset, offset1;
 
+    if (align < 1) align = 1;
+#ifdef TCC_TARGET_TRIRV
+    /* TriRV 对齐可为 9（非 2 的幂）；位掩码圆整对 a=9 会清 bit3。 */
+    offset = ((sec->data_offset + align - 1) / align) * align;
+#else
     offset = (sec->data_offset + align - 1) & -align;
+#endif
     offset1 = offset + size;
     if (sec->sh_type != SHT_NOBITS && offset1 > sec->data_allocated)
         section_realloc(sec, offset1);
