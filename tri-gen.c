@@ -619,6 +619,12 @@ static tri_u128 tri_tf45_int(int64_t val)
 
 ST_FUNC tri_u128 tri_tf45_raw(double v)
 {
+#if !defined(__TRIRV__) && __LDBL_MANT_DIG__ < 53
+#error "tri_tf45_raw host path needs >=53-bit long double; use a binary64+ host"
+#endif
+/* 53/64-bit long double 宿主（macOS ARM64=53、x86_64 SysV=64）当前仍走
+ * 定点归一化路径；其 seed SHA 由 tests/manifest 钉死（nc_v24 1edc…）。
+ * 106-bit 精确长双回退尚未实现，见 ACCEPTANCE 域 6。 */
 #ifdef __TRIRV__
     /* guest 的 double 就是 TF45 raw（9 tryte）：编码恒等，直接返回。
      * 不再做任何浮点归一化/舍入，因此编码器自身不依赖 3.0/0.5 等
