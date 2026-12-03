@@ -1840,10 +1840,19 @@ ST_FUNC void gen_va_arg(CType *t)
     gaddrof();                             /* vtop = va_list 变量的地址 */
     vtop->type.t = VT_PTR;
     r0 = ireg(gv(RC_INT));                 /* r0 = &ap（vtop 标记活跃） */
-    r1 = get_reg(RC_INT);                  /* 当前变参地址（结果左值） */
+    r1 = get_reg(RC_INT);                  /* 当前变参槽地址 */
     o(TRI_ENC_I(TRI_OP_LOAD, 0, r0, 2, ireg(r1)));       /* LW r1,0(r0) */
-    TRI_ADDI(TRI_T1, ireg(r1), XLEN);                     /* t1 = ap + XLEN（scratch） */
-    o(TRI_ENC_S(TRI_OP_STORE, 0, TRI_T1, r0, 2));        /* SW t1,0(r0) */
+    /* 不用固定 scratch：r1 可能正好是 T1，T1=r1+9 会把结果左值指针
+       改成下一槽。先 +9 写回 ap，再 -9 还原槽地址。 */
+    TRI_ADDI(ireg(r1), ireg(r1), XLEN);
+    o(TRI_ENC_S(TRI_OP_STORE, 0, ireg(r1), r0, 2));      /* SW r1,0(r0) */
+    TRI_ADDI(ireg(r1), ireg(r1), -XLEN);
+    if ((t->t & VT_BTYPE) == VT_STRUCT) {
+        /* 变参 block 的 struct 槽存的是地址（gfunc_call 的约定）；
+           va_arg(ap, struct S) 返回该地址处的 S 左值。必须在 ap 前进
+           之后做，否则游标会变成“结构体字段值 + 9”。 */
+        o(TRI_ENC_I(TRI_OP_LOAD, 0, ireg(r1), 2, ireg(r1))); /* LW r1,0(r1) */
+    }
     vtop[0].r = r1 | VT_LVAL;              /* 结果 lvalue 最后落位 */
     vtop[0].type = *t;
 }
