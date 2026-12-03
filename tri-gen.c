@@ -617,14 +617,153 @@ static tri_u128 tri_tf45_int(int64_t val)
     return tri_u128_add(sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0), M);
 }
 
+#if !defined(__TRIRV__)
+/* 精确 host 回退：IEEE-754 binary64 -> TF45。
+ * 53/64-bit long double 的 mx=la*3^33 会丢低位；这里直接拆 double
+ * 位域（m×2^e），用 32-bit limb bignum 做 3^k 缩放与长除，舍入到
+ * 34-trit 尾数。仅 host 编译使用，guest 路径仍是 raw 恒等。 */
+#define TRI_BN_LIMBS 80
+typedef struct { uint32_t w[TRI_BN_LIMBS]; int n; } TriBn;
+static void tri_bn_zero(TriBn *a) { memset(a, 0, sizeof *a); }
+static void tri_bn_trim(TriBn *a) { while (a->n > 0 && a->w[a->n - 1] == 0) a->n--; }
+static void tri_bn_from_u64(TriBn *a, uint64_t v) {
+    tri_bn_zero(a);
+    a->w[0] = (uint32_t)v; a->w[1] = (uint32_t)(v >> 32); a->n = 2;
+    tri_bn_trim(a);
+}
+static void tri_bn_copy(TriBn *d, const TriBn *s) { memcpy(d, s, sizeof *d); }
+static int tri_bn_cmp(const TriBn *a, const TriBn *b) {
+    int i;
+    if (a->n != b->n) return a->n < b->n ? -1 : 1;
+    for (i = a->n - 1; i >= 0; i--)
+        if (a->w[i] != b->w[i]) return a->w[i] < b->w[i] ? -1 : 1;
+    return 0;
+}
+static void tri_bn_shl(TriBn *a, int bits) {
+    int words, i;
+    if (bits <= 0 || a->n == 0) return;
+    words = bits / 32; bits %= 32;
+    if (words) {
+        for (i = TRI_BN_LIMBS - 1; i >= 0; i--)
+            a->w[i] = (i >= words) ? a->w[i - words] : 0;
+        a->n += words; if (a->n > TRI_BN_LIMBS) a->n = TRI_BN_LIMBS;
+    }
+    if (bits) {
+        uint32_t carry = 0;
+        for (i = 0; i < a->n; i++) {
+            uint32_t nw = (a->w[i] << bits) | carry;
+            carry = a->w[i] >> (32 - bits);
+            a->w[i] = nw;
+        }
+        if (carry && a->n < TRI_BN_LIMBS) a->w[a->n++] = carry;
+    }
+    tri_bn_trim(a);
+}
+static void tri_bn_mul3(TriBn *a) {
+    uint64_t carry = 0; int i;
+    for (i = 0; i < a->n; i++) {
+        uint64_t x = (uint64_t)a->w[i] * 3 + carry;
+        a->w[i] = (uint32_t)x; carry = x >> 32;
+    }
+    if (carry && a->n < TRI_BN_LIMBS) a->w[a->n++] = (uint32_t)carry;
+}
+static void tri_bn_mul3n(TriBn *a, int n) { while (n-- > 0) tri_bn_mul3(a); }
+static void tri_bn_sub(TriBn *a, const TriBn *b) {
+    int64_t borrow = 0; int i;
+    for (i = 0; i < a->n; i++) {
+        int64_t x = (int64_t)a->w[i] - (i < b->n ? b->w[i] : 0) - borrow;
+        borrow = x < 0; a->w[i] = (uint32_t)(x + (borrow << 32));
+    }
+    tri_bn_trim(a);
+}
+static int tri_bn_bitlen(const TriBn *a) {
+    uint32_t top; int b = 0;
+    if (a->n == 0) return 0;
+    top = a->w[a->n - 1];
+    while (top) { b++; top >>= 1; }
+    return (a->n - 1) * 32 + b;
+}
+static int tri_bn_bit(const TriBn *a, int i) {
+    if (i < 0 || i / 32 >= a->n) return 0;
+    return (a->w[i / 32] >> (i % 32)) & 1;
+}
+/* 正 N/D 四舍五入（半上）；商预期 <= 3^34，返回 uint64。 */
+static uint64_t tri_bn_div_round(const TriBn *N, const TriBn *D) {
+    TriBn rem, tmp; uint64_t q = 0; int i, bl = tri_bn_bitlen(N);
+    tri_bn_zero(&rem);
+    for (i = bl - 1; i >= 0; i--) {
+        tri_bn_shl(&rem, 1);
+        if (tri_bn_bit(N, i)) {
+            rem.w[0] |= 1;
+            if (rem.n == 0) rem.n = 1;
+        }
+        tri_bn_trim(&rem);
+        if (tri_bn_cmp(&rem, D) >= 0) {
+            tri_bn_sub(&rem, D);
+            if (i < 64) q |= (uint64_t)1 << i;
+        }
+    }
+    tri_bn_copy(&tmp, &rem); tri_bn_shl(&tmp, 1);
+    if (tri_bn_cmp(&tmp, D) >= 0) q++;
+    return q;
+}
+/* v = m*2^e2（m>0）；与 3^k 比较。 */
+static int tri_bin64_cmp_pow3(uint64_t m, int e2, long k) {
+    TriBn N, D, L, R;
+    tri_bn_from_u64(&N, m); tri_bn_from_u64(&D, 1);
+    if (e2 >= 0) tri_bn_shl(&N, e2); else tri_bn_shl(&D, -e2);
+    tri_bn_copy(&L, &N); tri_bn_copy(&R, &D);
+    if (k >= 0) tri_bn_mul3n(&R, (int)k); else tri_bn_mul3n(&L, (int)-k);
+    return tri_bn_cmp(&L, &R);
+}
+static tri_u128 tri_tf45_bin64_exact(double v) {
+    union { double d; uint64_t u; } bits;
+    uint64_t frac, m;
+    int exp, e2, sign = 0;
+    long e3, k;
+    TriBn N, D;
+    uint64_t M, mant34 = tri_u128_to_u64(TRI_TF_P_MANT);
+    long E;
+    bits.d = v;
+    sign = (bits.u >> 63) != 0;
+    exp = (int)((bits.u >> 52) & 0x7ff);
+    frac = bits.u & ((1ULL << 52) - 1);
+    if (exp == 0) { m = frac; e2 = -1074; }
+    else { m = frac | (1ULL << 52); e2 = exp - 1075; }
+    if (!m) return sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0);
+    {
+        double av = sign ? -v : v;
+        int fe;
+        double f = frexp(av, &fe);
+        e3 = (long)floor(((double)(fe - 1) + log2(f)) / log2(3.0));
+        while (tri_bin64_cmp_pow3(m, e2, e3) < 0) e3--;
+        while (tri_bin64_cmp_pow3(m, e2, e3 + 1) >= 0) e3++;
+    }
+    k = 33 - e3;
+    tri_bn_from_u64(&N, m); tri_bn_from_u64(&D, 1);
+    if (e2 >= 0) tri_bn_shl(&N, e2); else tri_bn_shl(&D, -e2);
+    if (k >= 0) tri_bn_mul3n(&N, (int)k); else tri_bn_mul3n(&D, (int)-k);
+    M = tri_bn_div_round(&N, &D);
+    E = e3 + TRI_TF_BIAS;
+    if (M >= mant34) { M /= 3; E++; }
+    if (E >= TRI_TF_MAX_EXP)
+        return tri_u128_add(sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0),
+                            tri_u128_mul(tri_u128_from_u64((uint64_t)TRI_TF_MAX_EXP), TRI_TF_P_MANT));
+    if (E <= 0) return sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0);
+    return tri_u128_add(sign ? TRI_TF_P_SIGN : tri_u128_make(0, 0),
+        tri_u128_add(tri_u128_mul(tri_u128_from_u64((uint64_t)E), TRI_TF_P_MANT),
+                     tri_u128_from_u64(M)));
+}
+#endif
+
 ST_FUNC tri_u128 tri_tf45_raw(double v)
 {
 #if !defined(__TRIRV__) && __LDBL_MANT_DIG__ < 53
 #error "tri_tf45_raw host path needs >=53-bit long double; use a binary64+ host"
 #endif
-/* 53/64-bit long double 宿主（macOS ARM64=53、x86_64 SysV=64）当前仍走
- * 定点归一化路径；其 seed SHA 由 tests/manifest 钉死（nc_v24 1edc…）。
- * 106-bit 精确长双回退尚未实现，见 ACCEPTANCE 域 6。 */
+/* Host 路径统一走精确 binary64 位拆解（tri_tf45_bin64_exact），
+ * 不再依赖 long double 宽度；旧 long double 代码仅保留作历史对照，
+ * 运行时不可达。guest 路径仍是 TF45 raw 恒等。 */
 #ifdef __TRIRV__
     /* guest 的 double 就是 TF45 raw（9 tryte）：编码恒等，直接返回。
      * 不再做任何浮点归一化/舍入，因此编码器自身不依赖 3.0/0.5 等
@@ -646,6 +785,15 @@ ST_FUNC tri_u128 tri_tf45_raw(double v)
 
     tri_u128 base = tri_u128_mul(tri_u128_from_u64((uint64_t)TRI_TF_MAX_EXP),
                                  TRI_TF_P_MANT);
+#if !defined(__TRIRV__)
+    if (isnan(v))
+        return tri_u128_add(base, tri_u128_from_u64(1));
+    if (isinf(v))
+        return tri_u128_add(v < 0 ? TRI_TF_P_SIGN : tri_u128_make(0, 0), base);
+    if (v == 0.0)
+        return signbit(v) ? TRI_TF_P_SIGN : tri_u128_make(0, 0);
+    return tri_tf45_bin64_exact(v);
+#endif
     long double lim;
     if (isnan(v))
         return tri_u128_add(base, tri_u128_from_u64(1));
