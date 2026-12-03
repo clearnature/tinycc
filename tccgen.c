@@ -3254,8 +3254,8 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
     } else if (IS_BININT(t1) || IS_BININT(t2)) {
         /* binary_c：?: 等普通类型组合也要保留 _BinInt 宽度/符号，
            否则分支常量被当原生 45-trit int 重解释。 */
-        int w1 = IS_BININT(t1) ? BININT_WIDTH(t1) : 32;
-        int w2 = IS_BININT(t2) ? BININT_WIDTH(t2) : 32;
+        int w1 = IS_BININT(t1) ? binint_width(t1) : 32;
+        int w2 = IS_BININT(t2) ? binint_width(t2) : 32;
         int u1 = IS_BININT(t1) ? !!(t1 & VT_UNSIGNED) : !!(t1 & VT_UNSIGNED);
         int u2 = IS_BININT(t2) ? !!(t2 & VT_UNSIGNED) : !!(t2 & VT_UNSIGNED);
         int w, u;
@@ -3265,8 +3265,7 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
             u = w1 >= w2, w = u ? w1 : w2;
         else
             u = w2 >= w1, w = u ? w2 : w1;
-        type.t = VT_INT | VT_BININT | VT_BININT_W(w)
-               | (u ? VT_UNSIGNED : 0);
+        type.t = binint_make(w, u, ((t1 | t2) & VT_BININT_EXACT) != 0);
     } else if (bt1 == VT_LLONG || bt2 == VT_LLONG) {
         /* cast to biggest op */
         type.t = VT_LLONG | VT_LONG;
@@ -3509,11 +3508,11 @@ static void gen_binop(int op)
         int noncomm = (op == '-' || op == '/' || op == '%'
                        || op == TOK_SHL || op == TOK_SHR || op == TOK_SAR);
         if (noncomm) {
-            int n2 = BININT_WIDTH(t2), u2 = !!(t2 & VT_UNSIGNED);
+            int n2 = binint_width(t2), u2 = !!(t2 & VT_UNSIGNED);
             CType lt = vtop[-1].type;
             lt.ref = NULL;
             lt.t = (lt.t & ~(VT_BTYPE|VT_UNSIGNED|VT_DEFSIGN))
-                 | VT_INT | VT_BININT | VT_BININT_W(n2)
+                 | binint_make(n2, u2, ((t1 | t2) & VT_BININT_EXACT) != 0)
                  | (u2 ? VT_UNSIGNED : 0);
             if ((vtop[-1].r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
                 vtop[-1].r &= ~VT_BIGLIT;
@@ -3538,11 +3537,11 @@ static void gen_binop(int op)
     }
     if (!IS_BININT(t1))
         tcc_error("_BinInt operation requires a _BinInt left operand");
-    n = BININT_WIDTH(t1);
+    n = binint_width(t1);
     uns = !!(t1 & VT_UNSIGNED);
     rt = vtop[-1].type;
     if (IS_BININT(t2) && op != TOK_SHL && op != TOK_SHR && op != TOK_SAR) {
-        int w2 = BININT_WIDTH(t2), u2 = !!(t2 & VT_UNSIGNED);
+        int w2 = binint_width(t2), u2 = !!(t2 & VT_UNSIGNED);
         int u1 = uns, w1 = n;
         if (u1 == u2)
             n = w1 > w2 ? w1 : w2, uns = u1;
@@ -3556,7 +3555,7 @@ static void gen_binop(int op)
     if (op != TOK_SHL && op != TOK_SHR && op != TOK_SAR) {
         rt.ref = NULL;
         rt.t = (rt.t & ~(VT_BTYPE|VT_UNSIGNED|VT_DEFSIGN))
-             | VT_INT | VT_BININT | VT_BININT_W(n) | (uns ? VT_UNSIGNED : 0);
+             | binint_make(n, uns, (t1 & VT_BININT_EXACT) != 0);
         if (!IS_BININT(t2)) {
             /* 原生 int 常量（如 i-- 的 -1）按目标 n/uns 归一；
                运行期原生值先转二补码再符号扩展。_BinChar/_TritInt
@@ -3736,6 +3735,12 @@ static void bitint_narrow(void)
        through gen_op), so guard against unbounded recursion. */
     if (in_narrow || !IS_BITINT(vtop->type.t))
         return;
+#ifdef TCC_TARGET_TRIRV
+    /* TriRV 的 _BitInt 已映射到 _BinInt 精确宽度，运行时 helper 负责
+       截断；这里再走二进制 SHL/SAR 会误用三值移位。 */
+    if (IS_BININT(vtop->type.t))
+        return;
+#endif
     w = BITINT_WIDTH(vtop->type.t);
     if (w >= 64)
         return;
@@ -3784,7 +3789,8 @@ static void binchar_cast(CType *type)
         CType it = *type;
         it.ref = NULL;
         it.t = (it.t & ~(VT_BTYPE|VT_UNSIGNED|VT_DEFSIGN)) | VT_INT;
-        it.t &= ~(VT_BINCHAR | VT_BININT | (0x3fu << VT_STRUCT_SHIFT));
+        it.t &= ~(VT_BINCHAR | VT_BININT | VT_BININT_EXACT | VT_BINT
+                  | (0x3fu << VT_STRUCT_SHIFT));
         gen_cast(&it);
         gen_binchar_narrow();
         vtop->type = *type;
@@ -3908,9 +3914,31 @@ static void binint_canon_runtime(int n, int uns, int from_native)
 
 /* 指针索引：_BinInt 规范 raw 先转原生有符号 45-trit，否则负数在
    strip 宽度位后会被当巨大正数。 */
-static void binint_to_native_index(void)
+static void binint_to_native_value(void)
 {
-    int n = BININT_WIDTH(vtop->type.t);
+    int n = binint_width(vtop->type.t);
+    if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST
+        && !(vtop->r & VT_BIGLIT)) {
+        /* 常量必须在编译期折叠：静态初始化器（如 offsetof）不允许
+           退化成 __bin_to_native 调用。raw 为 n 位二补码，先按符号
+           扩展成原生 45-trit 值。 */
+        uint64_t u = (uint64_t)vtop->c.i;
+        if (!(vtop->type.t & VT_UNSIGNED) && n < 64) {
+            uint64_t m = (uint64_t)1 << n;
+            if ((u & (m >> 1)) != 0)
+                u |= ~(m - 1);
+        }
+        vtop->c.i = (int64_t)u;
+        vtop->r = VT_CONST;
+        vtop->type.t = VT_LLONG | (vtop->type.t & VT_UNSIGNED);
+        vtop->type.ref = NULL;
+        return;
+    }
+    if (vtop->type.t & VT_UNSIGNED) {
+        /* raw 0..2^n-1 < 3^45；直接重标为原生无符号 45-trit。 */
+        vtop->type.t = VT_LLONG | VT_UNSIGNED;
+        return;
+    }
     vpushi(n);
     vpush_helper_name("__bin_to_native");
     vrott(3);
@@ -3921,10 +3949,15 @@ static void binint_to_native_index(void)
     vtop->type.ref = NULL;
 }
 
+static void binint_to_native_index(void)
+{
+    binint_to_native_value();
+}
+
 static void binint_cast(CType *type)
 {
-    int n = BININT_WIDTH(type->t), uns = !!(type->t & VT_UNSIGNED);
-    if (IS_BININT(vtop->type.t) && BININT_WIDTH(vtop->type.t) == n
+    int n = binint_width(type->t), uns = !!(type->t & VT_UNSIGNED);
+    if (IS_BININT(vtop->type.t) && binint_width(vtop->type.t) == n
         && !!(vtop->type.t & VT_UNSIGNED) == uns) {
         if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
             vtop->r = VT_CONST;
@@ -4064,6 +4097,11 @@ static void gen_cast(CType *type)
     if (IS_TRITN(type->t)) {
         tritn_cast(type);
         return;
+    }
+    /* 源 _BinInt/_BitInt → 原生整数/指针：先把二进制 raw 还原成
+       45-trit 有符号值；否则 (int)(_BitInt(4)9) 得到 2^64-7。 */
+    if (IS_BININT(vtop->type.t) && !is_float(type->t)) {
+        binint_to_native_value();
     }
 #endif
 
@@ -6189,11 +6227,6 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             break;
         case TOK_BITINT:
         {
-#ifdef TCC_TARGET_TRIRV
-            /* 方言 C 子集不含 _BitInt（trirv_cc parse 层拒绝）；上游的
-               bit 宽度窄化/容器假设在 45-trit 上无定义，明确拒绝。 */
-            tcc_error("TriRV: _BitInt is not supported");
-#endif
             /* C23 _BitInt(N).  N <= 64 only: the value is represented by the
                smallest standard integer type that holds N bits, which gives
                the size C23 requires, and bitint_narrow() truncates results
@@ -6232,6 +6265,10 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             bt = u;
             t = (t & ~(VT_BTYPE | VT_LONG | VT_STRUCT_MASK))
                 | u | VT_BINT | VT_BINT_W(n);
+#ifdef TCC_TARGET_TRIRV
+            /* 复用 _BinInt 运行库，保留精确 N（字段按位而非 N/8）。 */
+            t = binint_make(n, uns, 1);
+#endif
             typespec_found = 1;
             break;
         }
@@ -7578,7 +7615,7 @@ ST_FUNC void unary(void)
 #ifdef TCC_TARGET_TRIRV
         if (IS_BININT(vtop->type.t)) {
             CType rt = vtop->type;
-            int n = BININT_WIDTH(rt.t);
+            int n = binint_width(rt.t);
             vpushi(n);
             vpush_helper_name("__bin_not");
             vrott(3);

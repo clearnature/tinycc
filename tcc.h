@@ -1158,11 +1158,26 @@ struct filespec {
 #define VT_TRITN_W(n)   ((((unsigned)(n) + 8) & 0x3f) << VT_STRUCT_SHIFT)
 #define IS_TRITN(t)     (((t) & VT_TRITN) != 0)
 #define TRITN_WIDTH(t)  ((((unsigned)(t) >> VT_STRUCT_SHIFT) & 0x3f) - 8)
-/* B1.1：_BinInt(N)，N∈{8,16,32,64}；存储 9 tryte，运算降级到 __bin_*。 */
+/* B1.1：_BinInt(N)，N=8/16/32/64；C23 _BitInt(N≤64) 用 exact 宽域，
+   存储 9 tryte，运算降级到 __bin_*。 */
 #define VT_BININT       0x20000000
+#define VT_BININT_EXACT 0x80000000u /* TriRV _BitInt: width field is exact bits */
 #define VT_BININT_W(n)  ((((unsigned)(n) / 8) & 0x3f) << VT_STRUCT_SHIFT)
+#define VT_BININT_WX(n) ((((unsigned)((n) == 64 ? 0 : (n))) & 0x3f) << VT_STRUCT_SHIFT)
 #define IS_BININT(t)    (((t) & VT_BININT) != 0)
-#define BININT_WIDTH(t) ((((unsigned)(t) >> VT_STRUCT_SHIFT) & 0x3f) * 8)
+static inline int binint_width(unsigned t) {
+    if (t & VT_BININT_EXACT) {
+        int w = (int)((t >> VT_STRUCT_SHIFT) & 0x3f);
+        return w ? w : 64;
+    }
+    return (int)(((t >> VT_STRUCT_SHIFT) & 0x3f) * 8);
+}
+static inline unsigned binint_make(int w, int uns, int exact) {
+    unsigned t = VT_INT | VT_BININT | (uns ? VT_UNSIGNED : 0);
+    if (exact)
+        return t | VT_BININT_EXACT | VT_BINT | VT_BININT_WX(w);
+    return t | VT_BININT_W(w);
+}
 /* B2.0：_BinChar，8-bit byte 值存 2 tryte（0..255）。 */
 #define VT_BINCHAR      0x40000000
 #define IS_BINCHAR(t)   (((t) & VT_BINCHAR) != 0)

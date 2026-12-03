@@ -36,6 +36,7 @@
 
 /* 补丁表类型在 tri-isa.h；表本体由 tri-gen.c 定义（ONE_SOURCE 下单 TU） */
 ST_FUNC int tri_output_file(TCCState *s1, const char *filename);
+static int tri_write_elf_object(TCCState *s1, const char *filename);
 
 static Section *TRI_SEC_DATA, *TRI_SEC_RODATA, *TRI_SEC_BSS, *TRI_SEC_COMMON;
 static int TRI_LAYOUT_DONE;
@@ -557,10 +558,12 @@ ST_FUNC int tri_output_file(TCCState *s1, const char *filename)
      * .o 继续走既有 ELF ET_REL 检查产物，保持 writer 契约。 */
     if (dot && !strcmp(dot, ".trvo"))
         return tri_write_object(s1, filename);
+    if (dot && !strcmp(dot, ".o"))
+        return tri_write_elf_object(s1, filename);
     memset(&img, 0, sizeof img);
     if (tri_build_image(s1, &img) != 0)
         return -1;
-    if (dot && (!strcmp(dot, ".o") || !strcmp(dot, ".elf")))
+    if (dot && !strcmp(dot, ".elf"))
         rc = tri_write_elf(s1, filename, &img);
     else
         rc = tri_write_trv(s1, filename, &img);
@@ -914,6 +917,251 @@ static int tri_write_object(TCCState *s1, const char *filename)
 }
 
 
+/* ---- R6：ELF64 ET_REL 可重定位对象（TriRV 专用 reloc 编码） ---- */
+enum {
+    TRV_ELF_SEC_NULL = 0, TRV_ELF_SEC_TEXT, TRV_ELF_SEC_RELTEXT,
+    TRV_ELF_SEC_RO, TRV_ELF_SEC_RELRO, TRV_ELF_SEC_DATA,
+    TRV_ELF_SEC_RELDATA, TRV_ELF_SEC_BSS, TRV_ELF_SEC_SYM,
+    TRV_ELF_SEC_STR, TRV_ELF_SEC_SHSTR, TRV_ELF_SEC_COUNT
+};
+#define TRV_ELF_R_TEXT 0x100u
+#define TRV_ELF_R_LUI(rd)  (TRV_ELF_R_TEXT | (1u << 5) | ((rd) & 31u))
+#define TRV_ELF_R_JAL(rd)  (TRV_ELF_R_TEXT | (2u << 5) | ((rd) & 31u))
+#define TRV_ELF_R_DATA_PTR 3u
+#define TRV_ELF_R_DATA_32  4u
+
+static int tri_collect_obj(TCCState *s1, TriObjCtx *c, ElfW(Sym) **psyms, int *pnsyms)
+{
+    Section *ro = rodata_section, *da = data_section;
+    int i, nsyms;
+    ElfW(Sym) *syms;
+    memset(c, 0, sizeof *c);
+    c->s1 = s1;
+    nsyms = s1->symtab->data_offset / sizeof(ElfW(Sym));
+    c->nmap = nsyms;
+    c->map = tcc_malloc((nsyms ? nsyms : 1) * sizeof(int));
+    for (i = 0; i < nsyms; i++) c->map[i] = 0;
+    syms = (ElfW(Sym) *)s1->symtab->data;
+    for (i = 1; i < nsyms; i++) {
+        ElfW(Sym) *es = &syms[i];
+        int bind, sec;
+        const char *nm;
+        if (!es->st_name) continue;
+        nm = (const char *)s1->symtab->link->data + es->st_name;
+        if (!nm || !*nm) continue;
+        bind = ELFW(ST_BIND)(es->st_info);
+        sec = tri_obj_secid(s1, es->st_shndx);
+        if (sec == 0 && bind == STB_LOCAL) continue;
+        if (c->map[i] > 0) continue;
+        tri_obj_add(c, i, bind == STB_WEAK ? 2 : bind == STB_GLOBAL ? 1 : 0,
+                    sec, es->st_value, es->st_size, nm);
+    }
+    for (i = 0; i < NTP; i++) {
+        struct tri_patch *p = &TRI_PATCHES[i];
+        if (!tri_obj_sym_for(c, p->elf_idx, p->name)) return -1;
+    }
+    {
+        int secid;
+        for (secid = 2; secid <= 3; secid++) {
+            Section *sec = secid == 2 ? ro : da;
+            char relname[64]; Section *rel; int k, nr;
+            if (!sec) continue;
+            snprintf(relname, sizeof relname, ".rela%s", sec->name);
+            rel = tri_find_section(s1, relname);
+            if (!rel || !rel->data_offset) continue;
+            nr = rel->data_offset / (int)sizeof(ElfW_Rel);
+            for (k = 0; k < nr; k++) {
+                ElfW_Rel *rp = (ElfW_Rel *)rel->data + k;
+                int si = ELFW(R_SYM)(rp->r_info);
+                const char *nm = NULL;
+                if (si > 0 && si < nsyms && syms[si].st_name)
+                    nm = (const char *)s1->symtab->link->data + syms[si].st_name;
+                tri_obj_sym_for(c, si, nm);
+            }
+        }
+    }
+    *psyms = syms; *pnsyms = nsyms;
+    return 0;
+}
+
+static void tri_elf_pad(FILE *f, uint64_t target)
+{
+    while ((uint64_t)ftell(f) < target) fputc(0, f);
+}
+
+static int tri_write_elf_object(TCCState *s1, const char *filename)
+{
+    TriObjCtx c;
+    ElfW(Sym) *syms; int nsyms;
+    Section *ro = rodata_section, *da = data_section, *bs = bss_section;
+    uint32_t rolen = ro ? ro->data_offset : 0;
+    uint32_t dalen = da ? da->data_offset : 0;
+    uint32_t blen = bs ? bs->data_offset : 0;
+    int text_bytes = tri_text_n * 4;
+    int i, first_global = 1;
+    uint64_t off_text, off_reltext, off_ro, off_relro, off_data, off_reldata;
+    uint64_t off_sym, off_str, off_shstr, off_shoff;
+    int nreltext = NTP, nrelro = 0, nreldata = 0;
+    char *strtab; uint64_t strsz = 1; int *noff;
+    const char shstr[] = "\0.text\0.rela.text\0.rodata\0.rela.rodata\0.data\0.rela.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
+    FILE *f;
+    if (tri_collect_obj(s1, &c, &syms, &nsyms)) return -1;
+    if (ro) {
+        Section *rel = tri_find_section(s1, ".rela.rodata");
+        if (rel) nrelro = rel->data_offset / (int)sizeof(ElfW_Rel);
+    }
+    if (da) {
+        Section *rel = tri_find_section(s1, ".rela.data");
+        if (rel) nreldata = rel->data_offset / (int)sizeof(ElfW_Rel);
+    }
+    noff = tcc_malloc((c.nsym ? c.nsym : 1) * sizeof(int));
+    for (i = 0; i < c.nsym; i++) strsz += strlen(c.sym[i].name) + 1;
+    strtab = tcc_malloc(strsz);
+    strtab[0] = 0;
+    {
+        uint64_t o = 1;
+        for (i = 0; i < c.nsym; i++) {
+            int n = (int)strlen(c.sym[i].name);
+            noff[i] = (int)o;
+            memcpy(strtab + o, c.sym[i].name, n + 1);
+            o += n + 1;
+            if (c.sym[i].bind != 0 && first_global == 1)
+                first_global = i + 1;
+        }
+    }
+    if (first_global == 1) first_global = c.nsym + 1;
+    off_text = 64;
+    off_reltext = (off_text + text_bytes + 7) & ~7ULL;
+    off_ro = (off_reltext + (uint64_t)nreltext * 24 + 7) & ~7ULL;
+    off_relro = (off_ro + rolen + 7) & ~7ULL;
+    off_data = (off_relro + (uint64_t)nrelro * 24 + 7) & ~7ULL;
+    off_reldata = (off_data + dalen + 7) & ~7ULL;
+    off_sym = (off_reldata + (uint64_t)nreldata * 24 + 7) & ~7ULL;
+    off_str = off_sym + (uint64_t)(c.nsym + 1) * 24;
+    off_shstr = off_str + strsz;
+    off_shoff = (off_shstr + sizeof(shstr) + 7) & ~7ULL;
+    f = fopen(filename, "wb");
+    if (!f) { fprintf(stderr, "TriRV: cannot write %s\n", filename); return -1; }
+    fwrite("\177ELF\2\1\1", 1, 7, f);
+    for (i = 0; i < 9; i++) fputc(0, f);
+    tri_write_le16(f, 1); tri_write_le16(f, 243); tri_write_le32(f, 1);
+    tri_write_le64(f, 0); tri_write_le64(f, 0); tri_write_le64(f, off_shoff);
+    tri_write_le32(f, 0); tri_write_le16(f, 64); tri_write_le16(f, 0);
+    tri_write_le16(f, 0); tri_write_le16(f, 64);
+    tri_write_le16(f, TRV_ELF_SEC_COUNT); tri_write_le16(f, TRV_ELF_SEC_SHSTR);
+    for (i = 0; i < tri_text_n; i++) tri_write_le32(f, tri_text_words[i]);
+    tri_elf_pad(f, off_reltext);
+    for (i = 0; i < NTP; i++) {
+        struct tri_patch *p = &TRI_PATCHES[i];
+        int sid = tri_obj_sym_for(&c, p->elf_idx, p->name);
+        uint32_t ty = p->kind == TRI_R_JAL_SLOT ? TRV_ELF_R_JAL(p->rd)
+                                              : TRV_ELF_R_LUI(p->rd);
+        tri_write_le64(f, (uint64_t)p->text_off);
+        tri_write_le64(f, ((uint64_t)sid << 32) | ty);
+        tri_write_le64(f, (uint64_t)(int64_t)p->addend);
+    }
+    tri_elf_pad(f, off_ro);
+    if (rolen) fwrite(ro->data, 1, rolen, f);
+    tri_elf_pad(f, off_relro);
+    if (ro) {
+        Section *rel = tri_find_section(s1, ".rela.rodata");
+        int nr = rel ? rel->data_offset / (int)sizeof(ElfW_Rel) : 0;
+        for (i = 0; i < nr; i++) {
+            ElfW_Rel *rp = (ElfW_Rel *)rel->data + i;
+            int si = ELFW(R_SYM)(rp->r_info); int ty = ELFW(R_TYPE)(rp->r_info);
+            int sid = tri_obj_sym_for(&c, si, si > 0 && si < nsyms && syms[si].st_name
+                                      ? (const char *)s1->symtab->link->data + syms[si].st_name : NULL);
+            uint32_t et = ty == R_DATA_PTR ? TRV_ELF_R_DATA_PTR
+                                           : ty == R_DATA_32 ? TRV_ELF_R_DATA_32 : (uint32_t)ty;
+            tri_write_le64(f, (uint64_t)rp->r_offset);
+            tri_write_le64(f, ((uint64_t)sid << 32) | et);
+            tri_write_le64(f, (uint64_t)(int64_t)rp->r_addend);
+        }
+    }
+    tri_elf_pad(f, off_data);
+    if (dalen) fwrite(da->data, 1, dalen, f);
+    tri_elf_pad(f, off_reldata);
+    if (da) {
+        Section *rel = tri_find_section(s1, ".rela.data");
+        int nr = rel ? rel->data_offset / (int)sizeof(ElfW_Rel) : 0;
+        for (i = 0; i < nr; i++) {
+            ElfW_Rel *rp = (ElfW_Rel *)rel->data + i;
+            int si = ELFW(R_SYM)(rp->r_info); int ty = ELFW(R_TYPE)(rp->r_info);
+            int sid = tri_obj_sym_for(&c, si, si > 0 && si < nsyms && syms[si].st_name
+                                      ? (const char *)s1->symtab->link->data + syms[si].st_name : NULL);
+            uint32_t et = ty == R_DATA_PTR ? TRV_ELF_R_DATA_PTR
+                                           : ty == R_DATA_32 ? TRV_ELF_R_DATA_32 : (uint32_t)ty;
+            tri_write_le64(f, (uint64_t)rp->r_offset);
+            tri_write_le64(f, ((uint64_t)sid << 32) | et);
+            tri_write_le64(f, (uint64_t)(int64_t)rp->r_addend);
+        }
+    }
+    tri_elf_pad(f, off_sym);
+    for (i = 0; i < 24; i++) fputc(0, f);
+    for (i = 0; i < c.nsym; i++) {
+        TriObjSym *sy = &c.sym[i];
+        int shndx = sy->sec == 1 ? TRV_ELF_SEC_TEXT : sy->sec == 2 ? TRV_ELF_SEC_RO
+                  : sy->sec == 3 ? TRV_ELF_SEC_DATA : sy->sec == 4 ? TRV_ELF_SEC_BSS
+                  : sy->sec == 5 ? SHN_COMMON : SHN_UNDEF;
+        tri_write_le32(f, (uint32_t)noff[i]);
+        fputc((int)((sy->bind << 4) | (sy->sec == 1 ? STT_FUNC : STT_OBJECT)), f);
+        fputc(0, f);
+        tri_write_le16(f, (uint16_t)shndx);
+        tri_write_le64(f, sy->value); tri_write_le64(f, sy->size);
+    }
+    tri_elf_pad(f, off_str);
+    fwrite(strtab, 1, strsz, f);
+    tri_elf_pad(f, off_shstr);
+    fwrite(shstr, 1, sizeof(shstr), f);
+    tri_elf_pad(f, off_shoff);
+    {
+        struct { int name, type; uint64_t flags, addr, off, size; uint32_t link, info; uint64_t align, ent; } sh[TRV_ELF_SEC_COUNT];
+        memset(sh, 0, sizeof sh);
+        sh[TRV_ELF_SEC_TEXT].name = 1; sh[TRV_ELF_SEC_TEXT].type = 1;
+        sh[TRV_ELF_SEC_TEXT].flags = 0x6; sh[TRV_ELF_SEC_TEXT].off = off_text;
+        sh[TRV_ELF_SEC_TEXT].size = text_bytes; sh[TRV_ELF_SEC_TEXT].align = 4;
+        sh[TRV_ELF_SEC_RELTEXT].name = 7; sh[TRV_ELF_SEC_RELTEXT].type = 4;
+        sh[TRV_ELF_SEC_RELTEXT].flags = 0; sh[TRV_ELF_SEC_RELTEXT].off = off_reltext;
+        sh[TRV_ELF_SEC_RELTEXT].size = (uint64_t)nreltext * 24;
+        sh[TRV_ELF_SEC_RELTEXT].link = TRV_ELF_SEC_SYM; sh[TRV_ELF_SEC_RELTEXT].info = TRV_ELF_SEC_TEXT;
+        sh[TRV_ELF_SEC_RELTEXT].align = 8; sh[TRV_ELF_SEC_RELTEXT].ent = 24;
+        sh[TRV_ELF_SEC_RO].name = 18; sh[TRV_ELF_SEC_RO].type = 1; sh[TRV_ELF_SEC_RO].flags = 2;
+        sh[TRV_ELF_SEC_RO].off = off_ro; sh[TRV_ELF_SEC_RO].size = rolen;
+        sh[TRV_ELF_SEC_RO].align = ro ? ro->sh_addralign : 1;
+        sh[TRV_ELF_SEC_RELRO].name = 26; sh[TRV_ELF_SEC_RELRO].type = 4;
+        sh[TRV_ELF_SEC_RELRO].off = off_relro; sh[TRV_ELF_SEC_RELRO].size = (uint64_t)nrelro * 24;
+        sh[TRV_ELF_SEC_RELRO].link = TRV_ELF_SEC_SYM; sh[TRV_ELF_SEC_RELRO].info = TRV_ELF_SEC_RO;
+        sh[TRV_ELF_SEC_RELRO].align = 8; sh[TRV_ELF_SEC_RELRO].ent = 24;
+        sh[TRV_ELF_SEC_DATA].name = 39; sh[TRV_ELF_SEC_DATA].type = 1; sh[TRV_ELF_SEC_DATA].flags = 3;
+        sh[TRV_ELF_SEC_DATA].off = off_data; sh[TRV_ELF_SEC_DATA].size = dalen;
+        sh[TRV_ELF_SEC_DATA].align = da ? da->sh_addralign : 1;
+        sh[TRV_ELF_SEC_RELDATA].name = 45; sh[TRV_ELF_SEC_RELDATA].type = 4;
+        sh[TRV_ELF_SEC_RELDATA].off = off_reldata; sh[TRV_ELF_SEC_RELDATA].size = (uint64_t)nreldata * 24;
+        sh[TRV_ELF_SEC_RELDATA].link = TRV_ELF_SEC_SYM; sh[TRV_ELF_SEC_RELDATA].info = TRV_ELF_SEC_DATA;
+        sh[TRV_ELF_SEC_RELDATA].align = 8; sh[TRV_ELF_SEC_RELDATA].ent = 24;
+        sh[TRV_ELF_SEC_BSS].name = 56; sh[TRV_ELF_SEC_BSS].type = 8; sh[TRV_ELF_SEC_BSS].flags = 3;
+        sh[TRV_ELF_SEC_BSS].size = blen; sh[TRV_ELF_SEC_BSS].align = bs ? bs->sh_addralign : 1;
+        sh[TRV_ELF_SEC_SYM].name = 61; sh[TRV_ELF_SEC_SYM].type = 2; sh[TRV_ELF_SEC_SYM].off = off_sym;
+        sh[TRV_ELF_SEC_SYM].size = (uint64_t)(c.nsym + 1) * 24;
+        sh[TRV_ELF_SEC_SYM].link = TRV_ELF_SEC_STR; sh[TRV_ELF_SEC_SYM].info = first_global;
+        sh[TRV_ELF_SEC_SYM].align = 8; sh[TRV_ELF_SEC_SYM].ent = 24;
+        sh[TRV_ELF_SEC_STR].name = 69; sh[TRV_ELF_SEC_STR].type = 3; sh[TRV_ELF_SEC_STR].off = off_str;
+        sh[TRV_ELF_SEC_STR].size = strsz; sh[TRV_ELF_SEC_STR].align = 1;
+        sh[TRV_ELF_SEC_SHSTR].name = 77; sh[TRV_ELF_SEC_SHSTR].type = 3; sh[TRV_ELF_SEC_SHSTR].off = off_shstr;
+        sh[TRV_ELF_SEC_SHSTR].size = sizeof(shstr); sh[TRV_ELF_SEC_SHSTR].align = 1;
+        for (i = 0; i < TRV_ELF_SEC_COUNT; i++) {
+            tri_write_le32(f, (uint32_t)sh[i].name); tri_write_le32(f, (uint32_t)sh[i].type);
+            tri_write_le64(f, sh[i].flags); tri_write_le64(f, sh[i].addr);
+            tri_write_le64(f, sh[i].off); tri_write_le64(f, sh[i].size);
+            tri_write_le32(f, sh[i].link); tri_write_le32(f, sh[i].info);
+            tri_write_le64(f, sh[i].align); tri_write_le64(f, sh[i].ent);
+        }
+    }
+    fclose(f);
+    tcc_free(c.map); tcc_free(c.sym); tcc_free(noff); tcc_free(strtab);
+    return 0;
+}
+
 /* ---------------- TRVOBJ 读取 / 链接 ---------------- */
 typedef struct {
     uint32_t bind, sec, value, size;
@@ -995,6 +1243,191 @@ static void ld_tcc_free(LdObj *o, int n)
     tcc_free(o);
 }
 
+/* ---- R6：读取 TriRV ELF64 ET_REL（writer 的对称面） ---- */
+typedef struct {
+    uint32_t name, type; uint64_t flags, off, size;
+    uint32_t link, info; uint64_t align, entsize;
+} TrvElfSec;
+
+static int elf_read_at(FILE *f, uint64_t off, void *buf, size_t n)
+{
+    if (fseek(f, (long)off, SEEK_SET) != 0) return -1;
+    return fread(buf, 1, n, f) == n ? 0 : -1;
+}
+static uint16_t rd16(const unsigned char *p){ return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t rd32(const unsigned char *p){ return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24; }
+static uint64_t rd64(const unsigned char *p){ return (uint64_t)rd32(p) | ((uint64_t)rd32(p+4)<<32); }
+
+static int tri_ld_read_elf(const char *path, LdObj *o)
+{
+    FILE *f;
+    unsigned char eh[64], *sh = NULL, *shstr = NULL, *str = NULL;
+    TrvElfSec *secs = NULL;
+    int i, nsec, shstrndx;
+    int stext=-1, sro=-1, sdata=-1, sbss=-1, ssym=-1, sstr=-1;
+    int sreltext=-1, srelro=-1, sreldata=-1;
+    uint64_t shoff;
+    int *smap = NULL;
+    unsigned char *raw = NULL;
+    memset(o, 0, sizeof *o);
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fread(eh, 1, 64, f) != 64 || memcmp(eh, "\177ELF", 4) ||
+        eh[4] != 2 || rd16(eh+16) != 1 || rd16(eh+18) != 243) {
+        fclose(f); return -1;
+    }
+    shoff = rd64(eh + 40);
+    nsec = rd16(eh + 60); shstrndx = rd16(eh + 62);
+    if (nsec <= 0 || nsec > 1024) goto bad;
+    sh = tcc_malloc((size_t)nsec * 64);
+    if (elf_read_at(f, shoff, sh, (size_t)nsec * 64)) goto bad;
+    secs = tcc_mallocz((size_t)nsec * sizeof(*secs));
+    for (i = 0; i < nsec; i++) {
+        unsigned char *p = sh + i * 64;
+        secs[i].name = rd32(p); secs[i].type = rd32(p+4);
+        secs[i].flags = rd64(p+8); secs[i].off = rd64(p+24);
+        secs[i].size = rd64(p+32); secs[i].link = rd32(p+40);
+        secs[i].info = rd32(p+44); secs[i].align = rd64(p+48);
+        secs[i].entsize = rd64(p+56);
+    }
+    if (shstrndx <= 0 || shstrndx >= nsec) goto bad;
+    shstr = tcc_malloc((size_t)secs[shstrndx].size + 1);
+    if (elf_read_at(f, secs[shstrndx].off, shstr, (size_t)secs[shstrndx].size)) goto bad;
+    shstr[secs[shstrndx].size] = 0;
+#define SECNAME(s) ((char *)(shstr + (s).name))
+    for (i = 1; i < nsec; i++) {
+        const char *n = SECNAME(secs[i]);
+        if (!strcmp(n, ".text")) stext = i;
+        else if (!strcmp(n, ".rodata")) sro = i;
+        else if (!strcmp(n, ".data")) sdata = i;
+        else if (!strcmp(n, ".bss")) sbss = i;
+        else if (!strcmp(n, ".symtab")) ssym = i;
+        else if (!strcmp(n, ".strtab")) sstr = i;
+        else if (!strcmp(n, ".rela.text")) sreltext = i;
+        else if (!strcmp(n, ".rela.rodata")) srelro = i;
+        else if (!strcmp(n, ".rela.data")) sreldata = i;
+    }
+    if (stext < 0 || ssym < 0 || sstr < 0) goto bad;
+    o->nwords = (uint32_t)(secs[stext].size / 4);
+    o->text = tcc_malloc((o->nwords ? o->nwords : 1) * sizeof(uint32_t));
+    raw = tcc_malloc((size_t)secs[stext].size + 1);
+    if (elf_read_at(f, secs[stext].off, raw, (size_t)secs[stext].size)) goto bad;
+    for (i = 0; i < (int)o->nwords; i++) o->text[i] = rd32(raw + i * 4);
+    tcc_free(raw); raw = NULL;
+    if (sro >= 0) {
+        o->rolen = (uint32_t)secs[sro].size;
+        o->ro = tcc_malloc(o->rolen ? o->rolen : 1);
+        if (elf_read_at(f, secs[sro].off, o->ro, o->rolen)) goto bad;
+        o->roalign = (uint32_t)secs[sro].align;
+    }
+    if (sdata >= 0) {
+        o->datalen = (uint32_t)secs[sdata].size;
+        o->data = tcc_malloc(o->datalen ? o->datalen : 1);
+        if (elf_read_at(f, secs[sdata].off, o->data, o->datalen)) goto bad;
+        o->dataalign = (uint32_t)secs[sdata].align;
+    }
+    if (sbss >= 0) {
+        o->bsslen = (uint32_t)secs[sbss].size;
+        o->bssalign = (uint32_t)secs[sbss].align;
+    }
+    if (!o->roalign) o->roalign = 1;
+    if (!o->dataalign) o->dataalign = 1;
+    if (!o->bssalign) o->bssalign = 1;
+    str = tcc_malloc((size_t)secs[sstr].size + 1);
+    if (elf_read_at(f, secs[sstr].off, str, (size_t)secs[sstr].size)) goto bad;
+    str[secs[sstr].size] = 0;
+    {
+        uint32_t ntotal = (uint32_t)(secs[ssym].size / 24);
+        unsigned char *sym = tcc_malloc((size_t)ntotal * 24 + 1);
+        if (elf_read_at(f, secs[ssym].off, sym, (size_t)ntotal * 24)) { tcc_free(sym); goto bad; }
+        o->nsyms = ntotal ? ntotal - 1 : 0;
+        o->syms = tcc_mallocz((o->nsyms ? o->nsyms : 1) * sizeof(LdSym));
+        smap = tcc_mallocz((ntotal ? ntotal : 1) * sizeof(int));
+        for (i = 1; i < (int)ntotal; i++) {
+            unsigned char *p = sym + i * 24;
+            LdSym *sy = &o->syms[i - 1];
+            uint16_t shndx = rd16(p + 6);
+            sy->bind = p[4] >> 4;
+            if (sy->bind == STB_WEAK) sy->bind = 2;
+            else if (sy->bind == STB_GLOBAL) sy->bind = 1;
+            else sy->bind = 0;
+            sy->value = (uint32_t)rd64(p + 8);
+            sy->size = (uint32_t)rd64(p + 16);
+            if (shndx == SHN_UNDEF) sy->sec = 0;
+            else if (shndx == SHN_COMMON) sy->sec = 5;
+            else if (shndx == stext) sy->sec = 1;
+            else if (shndx == sro) sy->sec = 2;
+            else if (shndx == sdata) sy->sec = 3;
+            else if (shndx == sbss) sy->sec = 4;
+            else sy->sec = 0;
+            if (rd32(p) < secs[sstr].size) {
+                const char *nm = (char *)(str + rd32(p));
+                size_t nl = strlen(nm);
+                sy->name = tcc_malloc(nl + 1); memcpy(sy->name, nm, nl + 1);
+            } else {
+                sy->name = tcc_malloc(1); sy->name[0] = 0;
+            }
+            smap[i] = i;
+        }
+        tcc_free(sym);
+    }
+#define REL_COUNT(idx) ((idx) >= 0 ? (int)(secs[idx].size / 24) : 0)
+    o->npatches = REL_COUNT(sreltext);
+    o->patches = tcc_mallocz((o->npatches ? o->npatches : 1) * sizeof(LdPatch));
+    if (o->npatches) {
+        unsigned char *p = tcc_malloc((size_t)o->npatches * 24);
+        if (elf_read_at(f, secs[sreltext].off, p, (size_t)o->npatches * 24)) { tcc_free(p); goto bad; }
+        for (i = 0; i < (int)o->npatches; i++) {
+            uint64_t inf = rd64(p + i * 24 + 8);
+            uint64_t ty = inf & 0xffffffffu;
+            uint64_t si = inf >> 32;
+            LdPatch *pp = &o->patches[i];
+            if (!(ty & TRV_ELF_R_TEXT) || si >= 1u << 20 || si >= (uint64_t)(o->nsyms + 1)) { tcc_free(p); goto bad; }
+            pp->text_off = (uint32_t)rd64(p + i * 24);
+            pp->kind = (uint32_t)((ty >> 5) & 7);
+            pp->rd = (uint32_t)(ty & 31);
+            pp->symid = (uint32_t)si;
+            pp->addend = (int32_t)rd64(p + i * 24 + 16);
+        }
+        tcc_free(p);
+    }
+    o->nrels = REL_COUNT(srelro) + REL_COUNT(sreldata);
+    o->rels = tcc_mallocz((o->nrels ? o->nrels : 1) * sizeof(LdRel));
+    {
+        int ri = 0;
+        for (int which = 0; which < 2; which++) {
+            int idx = which ? sreldata : srelro;
+            int nr = REL_COUNT(idx), k;
+            unsigned char *p;
+            if (!nr) continue;
+            p = tcc_malloc((size_t)nr * 24);
+            if (elf_read_at(f, secs[idx].off, p, (size_t)nr * 24)) { tcc_free(p); goto bad; }
+            for (k = 0; k < nr; k++, ri++) {
+                uint64_t inf = rd64(p + k * 24 + 8);
+                uint64_t ty = inf & 0xffffffffu;
+                uint64_t si = inf >> 32;
+                LdRel *rp = &o->rels[ri];
+                if (si >= (uint64_t)(o->nsyms + 1)) { tcc_free(p); goto bad; }
+                rp->sec = which ? 3 : 2;
+                rp->off = (uint32_t)rd64(p + k * 24);
+                rp->symid = (uint32_t)si;
+                rp->addend = (int32_t)rd64(p + k * 24 + 16);
+                rp->type = ty == TRV_ELF_R_DATA_PTR ? R_DATA_PTR
+                         : ty == TRV_ELF_R_DATA_32 ? R_DATA_32 : (uint32_t)ty;
+            }
+            tcc_free(p);
+        }
+    }
+#undef REL_COUNT
+    tcc_free(smap); tcc_free(str); tcc_free(shstr); tcc_free(secs); tcc_free(sh);
+    fclose(f);
+    return 0;
+bad:
+    tcc_free(smap); tcc_free(str); tcc_free(shstr); tcc_free(secs); tcc_free(sh);
+    tcc_free(raw); fclose(f); return -1;
+#undef SECNAME
+}
+
 static int tri_ld_read(const char *path, LdObj *o)
 {
     FILE *f;
@@ -1002,10 +1435,18 @@ static int tri_ld_read(const char *path, LdObj *o)
     uint32_t ver, end;
     uint32_t i;
     memset(o, 0, sizeof *o);
-    f = fopen(path, "r");
+    f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "TriRV link: cannot open %s\n", path);
         return -1;
+    }
+    {
+        unsigned char sig[4];
+        if (fread(sig, 1, 4, f) == 4 && !memcmp(sig, "\177ELF", 4)) {
+            fclose(f);
+            return tri_ld_read_elf(path, o);
+        }
+        fseek(f, 0, SEEK_SET);
     }
     if (ld_bytes(f, magic, 8) || memcmp(magic, TRI_OBJ_MAGIC, 8)) {
         fprintf(stderr, "TriRV link: %s is not TRVOBJ\n", path);
@@ -1357,7 +1798,8 @@ ST_FUNC int tri_link_driver(int argc, char **argv)
         }
         if (a[0] == '-') continue;
         L = (int)strlen(a);
-        if (L > 5 && !strcmp(a + L - 5, ".trvo")) {
+        if ((L > 5 && !strcmp(a + L - 5, ".trvo")) ||
+            (L > 2 && (!strcmp(a + L - 2, ".o") || !strcmp(a + L - 4, ".elf")))) {
             files[nf++] = argv[i];
             has_obj = 1;
         } else {

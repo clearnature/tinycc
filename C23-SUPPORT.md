@@ -267,15 +267,12 @@ tcc 的 `tests2` 已经具备本文需要的一切：
 T0+T1+T2 之后的实际效果就是原先预期的那句话：现代头文件与 `nullptr`/`[[attr]]`/`bool`/`static_assert`/`typeof_unqual`/数字分隔符风格的真实代码基本可编，且**任何编不过的情况都会明确报错**。逐项状态与提交哈希见 `C23-TASKS.md`。
 
 
-## 9. TriRV 目标集边界（2026-12-03）
+## 9. TriRV 目标集边界（2026-12-04 更新）
 
-本 fork 的 **TriRV 目标**不是通用宿主后端：
-
-- `_BitInt(N)` 在 `tccgen.c` 的 `TCC_TARGET_TRIRV` 路径**全部明确拒绝**
-  （包括 N≤64）。C23 `_BitInt` 是二进制位宽语义，TriRV 的 45-trit 容器
-  没有对应 `sizeof`/提升/ABI；`_TritInt(N)` 是三进制 mod 3^N，不能冒充。
-  因此 TriRV 的 C23 目标集**不含 `_BitInt`**；负例由
-  `tests/corpus/c11_c23/91_reject_bitint65.c` 锁定。若未来要求支持，
-  按本文 T4 的新类型模型任务执行，不在当前目标集内静默降级。
-- `_Alignas` 现在支持 TriRV 的非 2^k 对齐（原始字节 + lcm）；默认成员
-  仍 9 对齐。`_BitInt` 与 VLA、位域、`_Complex` 一样属于明确边界。
+- `_BitInt(N)` **N≤64 已支持（tri-tcc 第二列）**：用 `_BinInt` 运行库
+  承载二进制 raw，由 `VT_BININT_EXACT` 保存精确 N（不是 N/8）；赋值/
+  算术/结构体/数组/varargs 按 N 截断。`N>64` 明确拒绝（C23 目标集上限）。
+  主路线 trirv_cc 的 parse 层仍不含 `_BitInt`，本项不冒充其能力。
+- `__attribute__((trirv_native))` 已支持函数体级三值方言；ABI 槽位不变。
+- 仍明确排除：VLA、位域、`_Complex`（目标模型/资源边界）。
+- `_Alignas` 已支持非 2^k 对齐（原始字节 + lcm；默认成员仍 9 对齐）。
