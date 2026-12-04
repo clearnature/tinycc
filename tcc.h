@@ -1770,6 +1770,7 @@ ST_FUNC void ggoto(void);
 ST_FUNC void o(unsigned int c);
 #endif
 ST_FUNC void gen_vla_sp_save(int addr);
+ST_FUNC void gen_vla_sp_save_base(int addr);
 ST_FUNC void gen_vla_sp_restore(int addr);
 ST_FUNC void gen_vla_alloc(CType *type, int align);
 

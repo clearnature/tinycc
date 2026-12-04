@@ -1186,6 +1186,7 @@ static void tri_fload_sp(int rd, long long off)
 
 /* ---- 函数序/跋（向上帧：保存槽 @S/S+9；s0=S+d+18；序言回填 20 槽） ---- */
 static int func_sub_sp_offset, num_va_regs, func_va_list_ofs;
+static int vla_base_pending;
 
 ST_FUNC void gfunc_prolog(Sym *func_sym)
 {
@@ -1195,6 +1196,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
 
     sym = func_type->ref;
     loc = -(2 * XLEN);
+    vla_base_pending = 0;
     func_sub_sp_offset = ind;
     ind += 20 * 4;                               /* 预留 20 槽（epilog 回填；大帧物化需要） */
 
@@ -1857,9 +1859,55 @@ ST_FUNC void gen_va_arg(CType *t)
     vtop[0].type = *t;
 }
 ST_FUNC void gen_clear_cache(void) { /* no-op */ }
-ST_FUNC void gen_vla_sp_save(int addr) { tcc_error("TriRV spike: VLA"); }
-ST_FUNC void gen_vla_sp_restore(int addr) { tcc_error("TriRV spike: VLA"); }
-ST_FUNC void gen_vla_alloc(CType *type, int align) { tcc_error("TriRV spike: VLA"); }
+
+/* ---- VLA（TriRV 栈向上生长） ----
+ * TCC 通用 VLA 模型假定向下栈：分配后 SP=数组基址，vla.loc 同时作
+ * 基址槽和嵌套恢复点。TriRV 反过来：分配抬高 SP，基址=旧 SP，
+ * 栈顶=新 SP；两者必须分槽保存（vla.loc/vla.topslot）。 */
+
+ST_FUNC void gen_vla_sp_save(int addr) {
+    tri_store_s0(addr, TRI_SP, 2);
+}
+
+ST_FUNC void gen_vla_sp_save_base(int addr)
+{
+    if (!vla_base_pending)
+        tcc_error("TriRV: VLA base slot missing");
+    tri_store_s0(addr, TRI_T6, 2);
+    vla_base_pending = 0;
+}
+
+ST_FUNC void gen_vla_sp_restore(int addr)
+{
+    tri_addr_s0(addr, TRI_T0);
+    o(TRI_ENC_I(TRI_OP_LOAD, 0, TRI_T0, 2, TRI_SP));   /* LW sp,0(t0) */
+}
+
+ST_FUNC void gen_vla_alloc(CType *type, int align)
+{
+    int rr = ireg(gv(RC_INT));
+    (void)type;
+    (void)align;
+    /* size 向上取整到 9 tryte：((n+8)/9)*9；除法走原生 DIV，
+       不用三值移位当二进制除。 */
+    TRI_ADDI(rr, rr, 8);
+    TRI_ADDI(TRI_T1, 0, 9);
+    o(TRI_ENC_R(TRI_DIV_OP, TRI_DIV_FUNCT2, TRI_T1, rr,
+                TRI_DIV_FUNCT, rr));
+    o(TRI_ENC_R(TRI_MUL_OP, TRI_MUL_FUNCT2, TRI_T1, rr,
+                TRI_MUL_FUNCT, rr));
+    /* 入口 SP 不保证 9 对齐；VLA 基址取对齐后的旧 SP。 */
+    TRI_ADDI(TRI_T6, TRI_SP, 8);
+    o(TRI_ENC_R(TRI_DIV_OP, TRI_DIV_FUNCT2, TRI_T1, TRI_T6,
+                TRI_DIV_FUNCT, TRI_T6));
+    o(TRI_ENC_R(TRI_MUL_OP, TRI_MUL_FUNCT2, TRI_T1, TRI_T6,
+                TRI_MUL_FUNCT, TRI_T6));
+    o(TRI_ENC_R(TRI_ADD_OP, TRI_ADD_FUNCT2, rr, TRI_T6,
+                TRI_ADD_FUNCT, TRI_SP));               /* sp = base + size */
+    vpop();
+    vla_base_pending = 1;
+}
+
 
 ST_FUNC void ggoto(void)
 {

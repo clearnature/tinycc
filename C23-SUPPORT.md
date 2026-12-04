@@ -274,5 +274,7 @@ T0+T1+T2 之后的实际效果就是原先预期的那句话：现代头文件�
   算术/结构体/数组/varargs 按 N 截断。`N>64` 明确拒绝（C23 目标集上限）。
   主路线 trirv_cc 的 parse 层仍不含 `_BitInt`，本项不冒充其能力。
 - `__attribute__((trirv_native))` 已支持函数体级三值方言；ABI 槽位不变。
-- 仍明确排除：VLA、位域、`_Complex`（目标模型/资源边界）。
+- **VLA（C99）tri-tcc 已支持**：按 TriRV 向上栈分配（基址=旧 SP、
+  栈顶=新 SP，`vla.loc`/`vla.topslot` 分槽恢复）；trirv_cc 仍拒绝。
+- 仍明确排除：位域、`_Complex`（目标模型/资源边界）。
 - `_Alignas` 已支持非 2^k 对齐（原始字节 + lcm；默认成员仍 9 对齐）。

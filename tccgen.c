@@ -146,7 +146,7 @@ static int nb_temp_local_vars;
 
 static struct scope {
     struct scope *prev;
-    struct { int loc, locorig, num; } vla;
+    struct { int loc, locorig, num, topslot; } vla;
     struct { Sym *s; int n; } cl;
     int *bsym, *csym;
     Sym *lstk, *llstk;
@@ -9401,6 +9401,7 @@ static void new_scope(struct scope *o)
     o->prev = cur_scope;
     cur_scope = o;
     cur_scope->vla.num = 0;
+    cur_scope->vla.topslot = 0;
 
     /* record local declaration stack position */
     o->lstk = local_stack;
@@ -11024,7 +11025,13 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         /* save before-VLA stack pointer if needed */
         if (cur_scope->vla.num == 0) {
             if (cur_scope->prev && cur_scope->prev->vla.num) {
+#ifdef TCC_TARGET_TRIRV
+                /* TriRV 栈向上生长：内层恢复点是外层 VLA 的栈顶，
+                   不是外层数组基址（基址存在 vla.loc）。 */
+                cur_scope->vla.locorig = cur_scope->prev->vla.topslot;
+#else
                 cur_scope->vla.locorig = cur_scope->prev->vla.loc;
+#endif
             } else {
                 gen_vla_sp_save(loc -= PTR_SIZE);
                 cur_scope->vla.locorig = loc;
@@ -11038,7 +11045,18 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
            result of alloca differs from RSP and is returned in RAX.  */
         gen_vla_result(addr), addr = (loc -= PTR_SIZE);
 #endif
+#ifdef TCC_TARGET_TRIRV
+        {
+            /* 向上栈：addr 槽存数组基址（旧 SP），topslot 存分配后的
+               栈顶；两者分离，嵌套 VLA 恢复才不会丢掉外层数组。 */
+            int topslot = loc -= PTR_SIZE;
+            gen_vla_sp_save_base(addr);
+            gen_vla_sp_save(topslot);
+            cur_scope->vla.topslot = topslot;
+        }
+#else
         gen_vla_sp_save(addr);
+#endif
         cur_scope->vla.loc = addr;
         cur_scope->vla.num++;
     } else if (has_init) {
