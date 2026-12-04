@@ -278,3 +278,27 @@ T0+T1+T2 之后的实际效果就是原先预期的那句话：现代头文件�
   栈顶=新 SP，`vla.loc`/`vla.topslot` 分槽恢复）；trirv_cc 仍拒绝。
 - 仍明确排除：位域、`_Complex`（目标模型/资源边界）。
 - `_Alignas` 已支持非 2^k 对齐（原始字节 + lcm；默认成员仍 9 对齐）。
+
+---
+
+## 附：C23 VMT（变长修饰类型）形参的实测根修（2026-12-04）
+
+C23 将 VMT 形参列为强制特性；ABI 与 C99 相同，仍不传隐藏 stride。
+本仓 `tri-tcc` 的 TokenString 回放机制（`func_vla_arg_code`）已存在，
+但 `int (*p)[m]` 这类**指针到 VLA** 形参未触发：
+
+- `post_type()` 的 `vla_array_str` 原先只在 `td & TYPE_NEST` 时保存；
+  指针到 VLA 的数组层带 `TYPE_PARAM` 但不带 `TYPE_NEST`，token 被释放；
+- `func_vla_arg()` 只看 `arg->type.ref->type.t & VT_VLA` 顶层，
+  VT_VLA 位于声明符内层 ref 链时被漏掉，prolog 不执行回放，
+  stride 槽保持脏值。
+
+修复（`tccgen.c`）：
+
+1. `type_has_vla_ref()` 递归 ptr→ref 链；
+2. `func_vla_arg()` 对内层 VMT 形参也调用 `func_vla_arg_code()`；
+3. token 保存条件改为 `(td & (TYPE_NEST | TYPE_PARAM))`。
+
+回归：`tests/trirv_tcc_vla.py` 新增 3 项（指针到 VLA 形参、全局维度、
+C23 `typeof` 继承 VLA 跨度），现 12/12；C11/C23 目标集 18/18；
+`-std=c23` 下 `__STDC_VERSION__=202311L` 已实测。

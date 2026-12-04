@@ -6836,7 +6836,7 @@ check:
 
         if (vla_array_str) {
             /* for function args, the top dimension is converted to pointer */
-	    if ((t1 & VT_VLA) && (td & TYPE_NEST))
+	    if ((t1 & VT_VLA) && (td & (TYPE_NEST | TYPE_PARAM)))
 	        s->vla_array_str = vla_array_str;
 	    else
 	        tok_str_free_str(vla_array_str);
@@ -11109,13 +11109,26 @@ static void func_vla_arg_code(Sym *arg)
     }
 }
 
+static int type_has_vla_ref(CType *t)
+{
+    if (t->t & VT_VLA)
+        return 1;
+    if ((t->t & VT_BTYPE) == VT_PTR && t->ref)
+        return type_has_vla_ref(&t->ref->type);
+    return 0;
+}
+
 static void func_vla_arg(Sym *sym)
 {
     Sym *arg;
 
-    for (arg = sym->type.ref->next; arg; arg = arg->next)
-        if ((arg->type.t & VT_BTYPE) == VT_PTR && (arg->type.ref->type.t & VT_VLA))
+    for (arg = sym->type.ref->next; arg; arg = arg->next) {
+        /* 指针到 VLA（int (*p)[m]）的 VT_VLA 在声明符内层 ref 链上；
+           旧判定只看 arg->type.ref->type 顶层，漏掉这种 VMT 形参，
+           stride 槽因此从未初始化。 */
+        if ((arg->type.t & VT_BTYPE) == VT_PTR && type_has_vla_ref(&arg->type))
             func_vla_arg_code(arg->type.ref);
+    }
 }
 
 /* set the local stack address for function parameter from gfunc_prolog() */
