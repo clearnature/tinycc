@@ -1,4 +1,4 @@
-/* tri-isa.h —— 由 trirv_isa.py 自动生成（单一真相源，勿手改）。
+/* tri-isa.h —— 由 isa.py 自动生成（单一真相源，勿手改）。
  * 生成脚本: gen_tri_isa_h.py（trirv 仓库）--check 模式作 T-1.8 一致性守卫；字段权重按 3^lo 三进制加权。 */
 #ifndef TRI_ISA_H
 #define TRI_ISA_H
@@ -471,7 +471,7 @@ enum { TRI_FMT_R=0, TRI_FMT_I, TRI_FMT_S, TRI_FMT_B, TRI_FMT_U, TRI_FMT_J };
 #define TRI_ENC_S(op,imm7,rs2,rs1,f)   ((op) + (f)*TRI_W_FUNCT + (rs1)*TRI_W_RS1 + (rs2)*TRI_W_RS2 + ((((int)((imm7)%2187)+2187)%2187)/81u)*TRI_W_FUNCT2 + ((((int)((imm7)%81)+81)%81))*TRI_W_RD)
 #define TRI_ENC_U(op,imm13,rd)         ((op) + (rd)*TRI_W_RD + (((int)((imm13)%1594323)+1594323)%1594323)*TRI_W_IMM13)
 
-/* 寄存器号（与 trirv_asm.py 别名表一致，x0-x31） */
+/* 寄存器号（与 asm.py 别名表一致，x0-x31） */
 #define TRI_ZERO 0u
 #define TRI_RA 1u
 #define TRI_SP 2u
