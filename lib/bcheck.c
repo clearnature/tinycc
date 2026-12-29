@@ -1377,14 +1377,13 @@ bound_sig signal(int signum, bound_sig handler)
 
     dprintf (stderr, "%s, %s() %d %p\n", __FILE__, __FUNCTION__,
              signum, handler);
-    retval = signal_redir(signum, handler ? signal_handler : handler);
+    retval = signal_redir(signum, handler != SIG_DFL && handler != SIG_IGN
+				  ? signal_handler : handler);
     if (retval != SIG_ERR) {
         if (bound_sig_used[signum])
             retval = bound_sig_data[signum].signal_handler;
-        if (handler) {
-            bound_sig_used[signum] = 1;
-            bound_sig_data[signum].signal_handler = handler;
-        }
+        bound_sig_used[signum] = 1;
+        bound_sig_data[signum].signal_handler = handler;
     }
     return retval;
 }
@@ -1420,7 +1419,7 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
         nact = *act;
         if (nact.sa_flags & SA_SIGINFO)
             nact.sa_sigaction = sig_sigaction;
-        else
+        else if (nact.sa_handler != SIG_DFL && nact.sa_handler != SIG_IGN)
             nact.sa_handler = sig_handler;
         retval = sigaction_redir(signum, &nact, &oact);
     }
@@ -1486,6 +1485,8 @@ void *__bound_malloc(size_t size, const void *caller)
         }
     }
 #endif
+    if (size >= ((size_t)-1 >> 1))
+	return NULL;
     /* we allocate one more byte to ensure the regions will be
        separated by at least one byte. With the glibc malloc, it may
        be in fact not necessary */
@@ -1515,6 +1516,8 @@ void *__bound_memalign(size_t align, size_t size, const void *caller)
 {
     void *ptr;
 
+    if (size >= ((size_t)-1 >> 1))
+	return NULL;
 #if HAVE_MEMALIGN
     /* we allocate one more byte to ensure the regions will be
        separated by at least one byte. With the glibc malloc, it may
@@ -1606,6 +1609,8 @@ void *__bound_realloc(void *ptr, size_t size, const void *caller)
         return NULL;
     }
 
+    if (size >= ((size_t)-1 >> 1))
+	return NULL;
     new_ptr = BOUND_REALLOC (ptr, size + 1);
     dprintf(stderr, "%s, %s(): %p, 0x%lx\n",
             __FILE__, __FUNCTION__, new_ptr, (unsigned long)size);
@@ -1651,6 +1656,8 @@ void *__bound_calloc(size_t nmemb, size_t size)
         }
     }
 #endif
+    if (size >= ((size_t)-1 >> 1))
+	return NULL;
     ptr = BOUND_MALLOC(size + 1);
     dprintf (stderr, "%s, %s(): %p, 0x%lx\n",
              __FILE__, __FUNCTION__, ptr, (unsigned long)size);

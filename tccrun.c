@@ -813,7 +813,7 @@ found:
 	switch (entry_format[j].form) { \
 	case DW_FORM_data1: (ln) += 1; break; \
 	case DW_FORM_data2: (ln) += 2; break; \
-	case DW_FORM_data4: (ln) += 3; break; \
+	case DW_FORM_data4: (ln) += 4; break; \
 	case DW_FORM_data8: (ln) += 8; break; \
 	case DW_FORM_data16: (ln) += 16; break; \
 	case DW_FORM_udata: dwarf_read_uleb128(&(ln), (end)); break; \
@@ -1025,17 +1025,17 @@ check_pc:
 		        break;
 		    case DW_LNE_define_file: /* deprecated */
 		        if (++filename_size < FILE_TABLE_SIZE) {
-		            filename_table[filename_size - 1].name = (char *)ln - 1;
-		            while (dwarf_read_1(ln, end)) {}
+		            filename_table[filename_size - 1].name = (char *)cp;
+		            while (dwarf_read_1(cp, end)) {}
 		            filename_table[filename_size - 1].dir_entry =
-		                dwarf_read_uleb128(&ln, end);
+		                dwarf_read_uleb128(&cp, end);
 		        }
 		        else {
-		            while (dwarf_read_1(ln, end)) {}
-		            dwarf_read_uleb128(&ln, end);
+		            while (dwarf_read_1(cp, end)) {}
+		            dwarf_read_uleb128(&cp, end);
 		        }
-		        dwarf_read_uleb128(&ln, end); // time
-		        dwarf_read_uleb128(&ln, end); // size
+		        dwarf_read_uleb128(&cp, end); // time
+		        dwarf_read_uleb128(&cp, end); // size
 		        break;
 		    case DW_LNE_hi_user - 1:
 		        function = (char *)cp;

@@ -628,6 +628,7 @@ typedef struct DLLReference {
 #define TYPE_DIRECT    2 /* type with variable */
 #define TYPE_PARAM     4 /* type declares function parameter */
 #define TYPE_NEST      8 /* nested call to post_type */
+#define TYPE_REF      16 /* postfix declarator constructs a pointer's referenced type */
 
 #define IO_BUF_SIZE 8192
 
@@ -742,6 +743,7 @@ struct TCCState {
     unsigned char rdynamic; /* if true, all symbols are exported */
     unsigned char symbolic; /* if true, resolve symbols in the current module first */
     unsigned char znodelete; /* Set DF_1_NODELETE in dynamic section */
+    unsigned char noexecstack; /* Force a non-executable PT_GNU_STACK */
     unsigned char filetype; /* file type for compilation (NONE,C,ASM) */
     unsigned char optimize; /* only to #define __OPTIMIZE__ */
     unsigned char option_pthread; /* -pthread option */
@@ -810,6 +812,7 @@ struct TCCState {
 
     char *tcc_lib_path; /* CONFIG_TCCDIR or -B option */
     char *soname; /* as specified on the command line (-soname) */
+    char *version_script; /* as specified on the command line (-Wl,-version-script=) */
     char *rpath; /* as specified on the command line (-Wl,-rpath=) */
     char *elfint; /* -Wl,-I... on command line */
     char *elf_entryname; /* "_start" unless set */
@@ -913,6 +916,7 @@ struct TCCState {
     Section *eh_frame_section;
     Section *eh_frame_hdr_section;
     unsigned long eh_start;
+    unsigned char eh_frame_ended;
     /* debug sections */
     Section *stab_section;
     Section *dwarf_info_section;
@@ -935,6 +939,7 @@ struct TCCState {
     #define qrel s1->qrel
 
     addr_t tls_start, tls_end;
+    int has_static_tls;
     int seen_execstack;
 
 #ifdef TCC_TARGET_RISCV64
@@ -969,9 +974,12 @@ struct TCCState {
     struct sym_version *sym_versions;
     int nb_sym_to_version;
     int *sym_to_version;
+    struct version_def *ver_def;
     int dt_verneednum;
+    int dt_verdefnum;
     Section *versym_section;
     Section *verneed_section;
+    Section *verdef_section;
 #endif
 
 #ifdef TCC_IS_NATIVE
@@ -1037,6 +1045,7 @@ struct filespec {
                                 char/short stored in integer registers) */
 #define VT_NONCONST  0x1000  /* VT_CONST, but not an (C standard) integer
                                 constant expression */
+#define VT_UNALIGNED 0x2000  /* address may not have the type's alignment */
 #define VT_MUSTBOUND 0x4000  /* bound checking must be done before
                                 dereferencing value */
 #define VT_BOUNDED   0x8000  /* value is bounded. The address of the

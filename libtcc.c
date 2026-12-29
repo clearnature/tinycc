@@ -834,6 +834,9 @@ static int tcc_compile(TCCState *s1, int filetype, const char *str, int fd)
                 tccgen_compile(s1);
             }
             tccelf_end_file(s1);
+#if TCC_EH_FRAME
+            tcc_eh_frame_end(s1);
+#endif
         }
     }
     tccgen_finish(s1);
@@ -931,6 +934,7 @@ LIBTCCAPI void tcc_delete(TCCState *s1)
 
     tcc_free(s1->tcc_lib_path);
     tcc_free(s1->soname);
+    tcc_free(s1->version_script);
     tcc_free(s1->rpath);
     tcc_free(s1->elfint);
     tcc_free(s1->elf_entryname);
@@ -1488,6 +1492,8 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
             SET_OR_CLEAR(s->filetype, AFF_WHOLE_ARCHIVE);
         } else if (link_option(&o, "znodelete")) {
             s->znodelete = 1;
+        } else if (link_option(&o, "version-script=")) {
+            tcc_set_str(&s->version_script, o.arg);
 #ifdef TCC_TARGET_PE
         } else if (link_option(&o, "large-address-aware")) {
             s->pe_characteristics |= 0x20;
@@ -1520,6 +1526,12 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
             ignoring = 1;
         } else if (link_option(&o, "z=")) {
             ignoring = 1;
+#ifdef TCC_TARGET_UNIX
+            if (!strcmp(o.arg, "noexecstack")) {
+                s->noexecstack = 1;
+                ignoring = 0;
+            }
+#endif
         } else if (link_option(&o, "L:")) {
             tcc_add_library_path(s, o.arg);
         } else if (link_option(&o, "l:")) {
