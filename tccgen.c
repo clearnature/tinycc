@@ -2475,7 +2475,21 @@ static int gen_opic_lt(uint64_t a, uint64_t b)
  * 40-trit 域逐 trit 运算，__int128 全域（3^40 ≈ 1.2e19 < 2^64，u64 亦可容）。
  * 负 int64 常量先映回 raw（+3^40）。结果 ≥ 2^63 装不回 CValue.i，
  * 由调用方回退 general_case（寄存器全域运行时）。 */
-#define TRI_FOLD_MOD tri_u128_make(0u, 0xa8b8b452291fe820ULL + 1u) /* 3^40 */
+/* 3^40 本身超 40-trit 单字上界 1：写作常量表达式（MAX+1）会在两种方言下都被
+ * expr_const/域检查拒（T-0 实录）。u128 是 80-trit 容器，运行期合成即可：
+ * MAX 由域内字面量构造（0xa8b8b452291fe820 = 3^40-1 恰在上界），MOD=MAX+1 运行期加。 */
+#define TRI_FOLD_MAX tri_u128_make(0u, 0xa8b8b452291fe820ULL)
+static tri_u128 tri_fold_mod(void)
+{
+    static tri_u128 v;
+    static int init;
+    if (!init) {
+        v = tri_u128_add(TRI_FOLD_MAX, tri_u128_from_u64(1u));
+        init = 1;
+    }
+    return v;
+}
+#define TRI_FOLD_MOD tri_fold_mod()
 #define TRI_U3 tri_u128_from_u64(3)
 
 static tri_u128 tri_fold_raw(int64_t v)

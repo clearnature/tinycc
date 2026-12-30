@@ -49,7 +49,10 @@ ST_DATA int pp_expr;
 /* 3^40 = 0xa8b8b452291fe821（恰一 u64）；limb 常量见 tri-wide.h。
    拼写注意：3^40 本身超出 40-trit 词域上界 3^40-1，词法层按 DEF-INT-LIT-01
    拒收裸字面量，故写作 (3^40-1) + 1 的常量表达式（值不变）。 */
-#define TRI_BIG_MOD tri_u128_make(0u, 0xa8b8b452291fe820ULL + 1u)
+#define TRI_BIG_MAX tri_u128_make(0u, 0xa8b8b452291fe820ULL)
+/* 40-trit 词域口径：TRI_BIG_MOD=3^40 本身超单字上界 1（裸 +1u 会被 expr_const 拒），
+ * 而唯一消费点的真值是溢出阈值 MOD-(1+t)=(3^40-1)-t=TRI_BIG_MAX-t——直接以 MAX 表达，
+ * 恒在域内。expr_const 的域守卫保持原样，未放宽。 */
 static tri_u128 *tri_big_tab;
 static int tri_big_n, tri_big_cap;
 
@@ -2987,9 +2990,8 @@ static void parse_number(const char *p)
             if (wov
                 || tri_u128_cmpu(w,
                        tri_u128_udiv(
-                           tri_u128_sub(TRI_BIG_MOD,
-                               tri_u128_add(tri_u128_from_u64(1),
-                                            tri_u128_from_u64((unsigned)t))),
+                           tri_u128_sub(TRI_BIG_MAX,
+                               tri_u128_from_u64((unsigned)t)),
                            tri_u128_from_u64((unsigned)b))) > 0)
                 wov = 1;
             else
