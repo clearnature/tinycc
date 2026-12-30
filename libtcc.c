@@ -856,6 +856,20 @@ LIBTCCAPI int tcc_compile_string(TCCState *s, const char *str)
 }
 
 /* define a preprocessor symbol. value can be NULL, sym can be "sym=val" */
+/* S2/B1 根因：-D 的 #define 文本到首次 next() 才 parse，tri_lang_mode_reset
+   时 define_find 恒 NULL（[DF] no_bin=0 实证）——命令行 opt-out/HOST_C 从未
+   生效，seed 一直按方言编译。改为 args 解析期同步到 TCCState 字段。 */
+ST_FUNC void tcc_set_dialect_flags(TCCState *s1, const char *name)
+{
+    size_t n = strcspn(name, "=");
+    if (n == sizeof("__TRIRV_NO_BINARY_INT__") - 1
+        && !strncmp(name, "__TRIRV_NO_BINARY_INT__", n))
+        s1->tri_dialect_no_binint = 1;
+    else if (n == sizeof("__TRIRV_HOST_C__") - 1
+        && !strncmp(name, "__TRIRV_HOST_C__", n))
+        s1->tri_dialect_host_c = 1;
+}
+
 LIBTCCAPI void tcc_define_symbol(TCCState *s1, const char *sym, const char *value)
 {
     const char *eq;
@@ -1990,9 +2004,11 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             break;
         case TCC_OPTION_D:
             tcc_define_symbol(s, optarg, NULL);
+            tcc_set_dialect_flags(s, optarg);
             break;
         case TCC_OPTION_U:
             tcc_undefine_symbol(s, optarg);
+            tcc_set_dialect_flags(s, optarg);
             break;
         case TCC_OPTION_L:
             tcc_add_library_path(s, optarg);

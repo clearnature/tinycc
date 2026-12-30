@@ -122,15 +122,9 @@ ST_FUNC void tri_lang_mode_reset(void)
 {
     tri_binary_int_init = 0;
     tri_binary_int = 0;
-    /* S2/B1 根因：HOST_C 是编译期已知的 TU 静态属性（-D__TRIRV_HOST_C__），
-       必须在 TU 开始时立即置位——此前在 parse_btype 延迟置位，导致 main 内
-       tcc_set_output_type→new_section 等「解析前运行」的代码 & 仍走三值本征
-       （sh_flags & SHF_PRIVATE 全假阳性 → 所有 section 进 priv → 后续死循环）。 */
-#ifdef __TRIRV_HOST_C__
-    tri_host_c_mode = 1;
-#else
-    tri_host_c_mode = 0;
-#endif
+    /* S2/B1 根因（终）：HOST_C/opt-out 是**被编译 TU** 的 -D 宏，但 -D 文本到首次
+       next() 才 parse，此处 define_find 恒 NULL——改读 args 解析期同步的 TCCState 字段。 */
+    tri_host_c_mode = tcc_state->tri_dialect_host_c;
 }
 
 
@@ -2645,6 +2639,10 @@ static void gen_opic(int op)
            装不回常量槽 → 回退运行时（后端寄存器全域单指令）。注意本征
            XOR 不自反：a^a = 逐 trit 2a mod 3 ≠ 0。 */
         case '&': case '^': case '|':
+            if (tri_host_c_mode) {   /* HOST_C TU：常量折叠用标准二进制语义（S2/B1） */
+                if (op == '&') l1 &= l2; else if (op == '|') l1 |= l2; else l1 ^= l2;
+                break;
+            }
             {
                 tri_u128 rr =
                     tri_fold_tritwise(tri_fold_raw((int64_t)l1),
@@ -6317,7 +6315,8 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
         tri_binary_int_init = 1;
     }
     if (tri_binary_int
-        && define_find(tok_alloc_const("__TRIRV_NO_BINARY_INT__")))
+        && (define_find(tok_alloc_const("__TRIRV_NO_BINARY_INT__"))
+            || tcc_state->tri_dialect_no_binint))   /* -D 形式（宏表延迟 parse，S2/B1） */
         tri_binary_int = 0;
     type_found = 0;
     typespec_found = 0;

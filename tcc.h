@@ -792,6 +792,8 @@ struct sym_attr {
 struct TCCState {
     unsigned char verbose; /* if true, display some information during compilation */
     unsigned char nostdinc; /* if true, no standard headers are added */
+    unsigned char tri_dialect_no_binint;   /* -D__TRIRV_NO_BINARY_INT__ args 期同步（S2/B1） */
+    unsigned char tri_dialect_host_c;       /* -D__TRIRV_HOST_C__ args 期同步（S2/B1） */
     unsigned char nostdlib; /* if true, no standard libraries are added */
     unsigned char nostdlib_paths; /* if true, the default paths are not searched for libraries */
     unsigned char nocommon; /* if true, do not use common symbols for .bss data */
@@ -1864,7 +1866,8 @@ ST_FUNC void gen_binchar_narrow(void);              /* B2.0：mod 256 */
 ST_FUNC tri_u128 tri_tf40_raw(double v);   /* TF40 编码（init_putv 常量池用） */
 ST_FUNC void gen_cvt_tri_narrow(int bt, int uns);
 ST_FUNC void gen_cvt_tri_narrow20(void);   /* TriRV __tint2：mod 3^20 + 20-trit 符号扩展 */
-ST_FUNC void tri_lang_mode_reset(void);  /* 每个 TU 重置 binary-int 方言判定 */
+ST_FUNC void tri_lang_mode_reset(void);
+ST_FUNC void tcc_set_dialect_flags(TCCState *s1, const char *name);  /* 每个 TU 重置 binary-int 方言判定 */
 ST_FUNC void gen_builtin_tri_lit(int a);   /* TriRV __builtin_tri_lit(x,a)：Post 文字运算直发 */
 ST_FUNC void gen_opit(int op);                      /* __tint 二元运算分派 */
 ST_FUNC void gen_tnot(void);                        /* __tint 一元非 */   /* R 值窄化 mod-243/59049（gen_cast 用） */
