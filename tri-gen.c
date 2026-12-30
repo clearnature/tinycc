@@ -942,6 +942,7 @@ ST_FUNC void load(int r, SValue *sv)
             if (sv->type.t & VT_BININT) {
                 /* _BinInt 常量本身就是二进制 raw（含 2^63..2^64-1），
                    不能按有符号负数加 3^40。 */
+                if (getenv("TRV_BIDBG")) fprintf(stderr,"[bidbg] VT_CONST BININT c.i=%lld(0x%llx) width=%d\n",(long long)sv->c.i,(unsigned long long)sv->c.i,binint_width(sv->type.t));
                 x = tri_u128_from_u64((uint64_t)sv->c.i);
             } else if (sv->type.t & VT_UNSIGNED) {
                 /* 无符号 64-bit 常量高半区（2^63..2^64-1）必须按正
