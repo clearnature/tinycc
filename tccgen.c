@@ -3411,8 +3411,11 @@ redo:
     }
 #ifdef TCC_TARGET_TRIRV
     if ((IS_BININT(t1) || IS_BININT(t2))
+        && !is_float(t1) && !is_float(t2)
         && bt1 != VT_PTR && bt2 != VT_PTR
         && bt1 != VT_FUNC && bt2 != VT_FUNC) {
+        /* 浮点操作数排除（B3 修复）：61.0 == 61 在 binary_int 下曾落入
+           gen_binop——把 double 常量的 c.ld 位模式当整数 canon，恒假。 */
         gen_binop(op);
         return;
     }

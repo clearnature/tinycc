@@ -1562,7 +1562,6 @@ static uint32_t ld_resolve(LdObj *o, uint32_t sid, LdGlobal *g, int ng,
             return 0;
         }
         *ok = 1;
-        if (!strcmp(sy->name, "strlen"))
         return gg->addr;
     }
     *ok = 1;
