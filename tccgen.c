@@ -3949,7 +3949,7 @@ static uint64_t tri_canon64(uint64_t a, int n, int uns)
 {
     uint64_t m, u;
     if (n >= 64)
-        return a;
+        return a & (((uint64_t)1 << 63) - 1);   /* S2 63 位承载：2^63−1 < 3^40−1 域内（64 位全域仍超域=损耗登记） */
     m = (uint64_t)1 << n;
     u = a % m;
     /* 40-trit 语义修订（P0-1/W2 根因）：不符号扩展到 64 位——2^64−16 之类的
