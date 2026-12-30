@@ -175,6 +175,15 @@ TRI_WIDE_FN tri_u128 tri_u128_udivmod(tri_u128 a, tri_u128 b, tri_u128 *rem)
             *rem = tri_u128_make(0, 0);
         return q;
     }
+    /* S2 快速路径（P0-1/B1）：a、b 均 < 2^63 ⊂ [0, 3^40−1] 时单 word
+     * native DIV/MOD 精确（bin_udivmod 同口径），替代 128 步恢复除法——
+     * seed 编译 2.1B 步（每次 u128 除法 ~4000 guest 步）实测的步数爆炸根因。 */
+    if (a.hi == 0 && b.hi == 0 && b.lo != 0) {
+        q.lo = a.lo / b.lo;
+        if (rem)
+            *rem = tri_u128_make(a.lo % b.lo, 0);
+        return q;
+    }
     for (i = 127; i >= 0; i--) {
         r = tri_u128_shl(r, 1);
         r.lo |= (uint64_t)tri_u128_bit(a, i);

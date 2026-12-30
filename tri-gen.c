@@ -1514,10 +1514,19 @@ static void gen_opil(int op)
         /* S2/B1：HOST_C TU（tri-tcc 自身源码，标准 C）位运算=二进制语义，
            发射 bin.c helper；方言 TU 保持三值本征（2026-11-22 拍板，ABI-01
            bitwise_golden trirv 列冻结）。 */
+        /* H2 修复（ADR-01 v2 补充裁决）：C 原生负 int 是 40-trit 三补码
+           word（3^40−x），直送 __bin_*(·,64) 的 %2^63 得垃圾（22&-8=22、
+           -1&15=14 实证）。int 操作数先 __bin_from_native(·,32) 归一到
+           mod 2^32 raw（域内精确），helper n=32；结果 raw 再 from_native
+           语义即 C int 位型（0xFFFFFFF8 → 赋回 int 时三补码正确）。 */
         const char *hn = (op == '&') ? "__bin_and"
                        : (op == '|') ? "__bin_or" : "__bin_xor";
         gv2(RC_INT, RC_INT);
-        vpushi(64);
+        vpushi(32); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
+        vswap();
+        vpushi(32); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
+        vswap();
+        vpushi(32);
         vpush_helper_name(hn);
         vrott(4);
         gfunc_call(3);
@@ -1551,13 +1560,21 @@ static void gen_opil(int op)
         /* S2/B1：HOST_C TU 移位=二进制 ×2^k（三值 SLLI=×3^k 仅方言） */
         const char *hn = (op == TOK_SHL) ? "__bin_shl"
                        : (op == TOK_SHR) ? "__bin_shr" : "__bin_sar";
+        /* H2 同族：被移位数 from_native(·,32) 归一（负 int 三补码 → mod 2^32
+           raw），n=32 域内精确（-16>>2 实测 7.3e17 垃圾）。 */
         gv2(RC_INT, RC_INT);
-        vpushi(64);
+        vswap();
+        vpushi(32); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
+        vswap();
+        vpushi(32);
         vpush_helper_name(hn);
         vrott(4);
         gfunc_call(3);
         vpushi(0);
         vtop->r = REG_IRET;
+        if (op == TOK_SAR) {   /* sar 结果 raw → C 有符号 int（__bin_to_native 读路径） */
+            vpushi(32); vpush_helper_name("__bin_to_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
+        }
         return;
     }
     if ((op == TOK_SHL || op == TOK_SHR || op == TOK_SAR)
@@ -1675,8 +1692,10 @@ ST_FUNC void gen_tnot(void)
     int a, d;
     gv(RC_INT);
     if (tri_host_c_mode) {
-        /* S2/B1：HOST_C TU ~ = 二进制取反（TNOT=2-x 仅方言） */
-        vpushi(64);
+        /* HOST_C TU ~ = 二进制取反（TNOT=2-x 仅方言）。n=32：~0=2^32−1 →
+           int 三补码 −1 ✓（n=64 的 2^63−1 在 40-trit 内解释为 −2.9e18，
+           bootstrap 限制记账 ADR-01 v2）。 */
+        vpushi(32);
         vpush_helper_name("__bin_not");
         vrott(3);
         gfunc_call(2);

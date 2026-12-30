@@ -4409,9 +4409,19 @@ error:
 #endif
                 }
 #if defined TCC_TARGET_TRIRV
-                /* 源端 VT_INT 同 value64：不截 32 位（40-trit 域） */
-                else if (sbt_bt == VT_INT)
-                    ;
+                /* 源端 VT_INT 同 value64：不截 32 位（40-trit 域）。
+                   H2 根因修复（B1，ADR-01 v2 补充裁决）：有符号 int 源 → 无符号
+                   llong 目标时，c.i 为 host int64 负值（2^64 域补码），物化时按
+                   %3^40 回绕成 (2^64−x)%3^40 垃圾（`(bin_uw)-8`→0x57474badd6e017d7，
+                   应为 3^40−8）。运行期 cast 走三补码正确，仅此常量折叠泄漏
+                   （host 侧 [GC] sbt=3 dbt=14 c.i=-8 实证命中本分支）。按 guest
+                   word 语义归一：负 → +3^40。 */
+                else if (sbt_bt == VT_INT) {
+                    if ((dbt & VT_UNSIGNED) && !(sbt & VT_UNSIGNED)
+                        && (int64_t)vtop->c.i < 0)
+                        vtop->c.i = (int64_t)((uint64_t)vtop->c.i
+                                              + 0xa8b8b452291fe820ULL + 1ULL);   /* +3^40，拆字面量避 40-trit 超域 */
+                }
 #endif
                 else if (sbt & VT_UNSIGNED)
                     vtop->c.i = (uint32_t)vtop->c.i;
