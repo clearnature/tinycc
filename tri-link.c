@@ -345,7 +345,7 @@ static int tri_build_image(TCCState *s1, TriObjImage *img)
         struct tri_patch *p = &TRI_PATCHES[i];
         /* 符号终址含 text 基址 TRI_TEXT_BASE（tri_get_section_base 已赋 sh_addr） */
         addr_t tgt = tri_patch_symbol(s1, p->name, p->elf_idx) + p->addend;
-        if (p->kind == TRI_R_JAL_SLOT) {
+            if (p->kind == TRI_R_JAL_SLOT) {
             /* 补丁槽自身随前置块前移（site 在 text 内 text_off 处） */
             int site_slot = (p->text_off + TRI_TEXT_BASE) / 4;
             int delta = (int)(tgt / 4) - site_slot;
