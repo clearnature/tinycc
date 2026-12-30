@@ -1439,8 +1439,7 @@ redo:
         s = s1->sections[i];
         if (s->sh_type != SHT_RELX)
             continue;
-        { char b[20]; unsigned long v = s->data_offset; int k = 19; int w; b[k] = 0; do { b[--k] = '0' + (v % 10); v /= 10; } while (v && k); __tri_syscall(64, 2, (long)"[R] off=", 8, 0, 0, 0); w = 19 - k; __tri_syscall(64, 2, (long)(b+k), w, 0, 0, 0); __tri_syscall(64, 2, (long)"\n", 1, 0, 0, 0); }
-        /* no need to handle got relocations */
+                /* no need to handle got relocations */
         if (s->link != symtab_section)
             continue;
         for_each_elem(s, 0, rel, ElfW_Rel) {

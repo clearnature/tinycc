@@ -1364,6 +1364,7 @@ static void gcall_or_jmp(int docall)
     }
 }
 
+extern int tri_binary_int;   /* tccgen.c 定义（S2/B1 native 位运算分流用） */
 ST_FUNC void gfunc_call(int nb_args)
 {
     int i, s, abase = 0, hidden = 0, nreg, explicit_n, need_block, block_bytes = 0;
@@ -1510,6 +1511,21 @@ static void gen_opil(int op)
        本征 XOR 不自反：a^a = 逐 trit 2a mod 3 ≠ 0（三进制固有，勿按二进制
        直觉用）。 */
     if (op == '&' || op == '|' || op == '^') {
+        if (!tri_binary_int) {
+            /* S2/B1：native TU 位运算=标准 C 二进制语义（三值 TAND/TOR/XOR
+               仅目标模型方言）。发射 bin.c 二进制 helper（63 位承载精确）——
+               三值 AND(16,64)=10≠0 曾致 flags 位测试全错（BIN 位误判根因）。 */
+            const char *hn = (op == '&') ? "__bin_and"
+                           : (op == '|') ? "__bin_or" : "__bin_xor";
+            gv2(RC_INT, RC_INT);
+            vpushi(64);
+            vpush_helper_name(hn);
+            vrott(4);
+            gfunc_call(3);
+            vpushi(0);
+            vtop->r = REG_IRET;
+            return;
+        }
         gv2(RC_INT, RC_INT);
         a = ireg(vtop[-1].r);
         b = ireg(vtop[0].r);
@@ -1531,6 +1547,19 @@ static void gen_opil(int op)
        mod 3^40 → 左移/无符号右移恒 0；有符号右移 |x|<3^40=除数 → 截断商亦恒 0。k<0 /
        k>4096 编译期报错（NEG 门控）。方案 A ×2^k 路径（ADD 链/MUL/DIVU+
        floor 修正）整体退役。 */
+    if (!tri_binary_int && (op == TOK_SHL || op == TOK_SHR || op == TOK_SAR)) {
+        /* S2/B1：native TU 移位=标准 C 二进制（×2^k；三值 SLLI=×3^k 仅方言） */
+        const char *hn = (op == TOK_SHL) ? "__bin_shl"
+                       : (op == TOK_SHR) ? "__bin_shr" : "__bin_sar";
+        gv2(RC_INT, RC_INT);
+        vpushi(64);
+        vpush_helper_name(hn);
+        vrott(4);
+        gfunc_call(3);
+        vpushi(0);
+        vtop->r = REG_IRET;
+        return;
+    }
     if ((op == TOK_SHL || op == TOK_SHR || op == TOK_SAR)
         && (vtop[0].r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST
         && !(vtop[0].r & VT_BIGLIT)) {
@@ -1645,6 +1674,16 @@ ST_FUNC void gen_tnot(void)
 {
     int a, d;
     gv(RC_INT);
+    if (!tri_binary_int) {
+        /* S2/B1：native TU ~ = 标准 C 二进制取反（TNOT=2-x 仅方言） */
+        vpushi(64);
+        vpush_helper_name("__bin_not");
+        vrott(3);
+        gfunc_call(2);
+        vpushi(0);
+        vtop->r = REG_IRET;
+        return;
+    }
     a = ireg(vtop[0].r);
     vtop--;
     d = get_reg(RC_INT);

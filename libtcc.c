@@ -1080,7 +1080,6 @@ static int tcc_add_binary(TCCState *s1, int flags, const char *filename, int fd)
     int ret = 0;
 
     s1->current_filename = filename;
-    { long w = __tri_syscall(64, 2, (long)"[C] add_binary\n", 15, 0, 0, 0); (void)w; }
     obj_type = tcc_object_type(fd, &ehdr);
     lseek(fd, 0, SEEK_SET);
 
@@ -1172,7 +1171,6 @@ static int tcc_add_binary(TCCState *s1, int flags, const char *filename, int fd)
     close(fd);
     s1->current_filename = saved_filename;
     if (ret == FILE_NOT_RECOGNIZED)
-        { long w = __tri_syscall(64, 2, (long)"[D] not-recog file=", 18, 0, 0, 0); (void)w; { const char *x = filename; unsigned long l = 0; while (x[l]) l++; __tri_syscall(64, 2, (long)x, l, 0, 0, 0); __tri_syscall(64, 2, (long)"\n", 1, 0, 0, 0); } return tcc_error_noabort("%s: unrecognized file type", filename); }
     return ret;
 }
 
@@ -1207,7 +1205,6 @@ static int guess_filetype(const char *filename)
     if (1) {
         /* use a file extension to detect a filetype */
         const char *ext = tcc_fileextension(filename);
-        { const char *x = ext; unsigned long l = 0; while (x[l]) l++; __tri_syscall(64, 2, (long)"[B] ext=", 8, 0, 0, 0); if (l) __tri_syscall(64, 2, (long)x, l, 0, 0, 0); __tri_syscall(64, 2, (long)"\n", 1, 0, 0, 0); }
         if (ext[0]) {
             ext++;
             if (!strcmp(ext, "S"))
@@ -1269,8 +1266,6 @@ ST_FUNC int tcc_add_file_internal(TCCState *s1, const char *filename, int flags)
 
 LIBTCCAPI int tcc_add_file(TCCState *s, const char *filename)
 {
-    { long w = __tri_syscall(64, 2, (long)"[A] ", 4, 0, 0, 0); (void)w; }
-    { char b[16]; unsigned long v = s->filetype; int i = 15; b[i] = 0; do { b[--i] = '0' + (v % 10); v /= 10; } while (v && i); __tri_syscall(64, 2, (long)(b+i), 15-i, 0, 0, 0); __tri_syscall(64, 2, (long)"\n", 1, 0, 0, 0); }
     return tcc_add_file_internal(s, filename, s->filetype | AFF_PRINT_ERROR);
 }
 
