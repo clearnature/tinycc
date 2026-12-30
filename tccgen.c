@@ -9088,7 +9088,7 @@ ST_FUNC int expr_const(void)
     int64_t wc = expr_const64();
     c = wc;
     if (c != wc && (unsigned)c != wc)
-        { char db[160]; snprintf(db,sizeof(db),"constant exceeds 32 bit (val=%lld hex=0x%llx tok=%d name=[%s] at %s:%d)",(long long)wc,(unsigned long long)wc,(int)tok,get_tok_str(tok,&tokc),file?file->filename:"?",file?file->line_num:-1); tcc_error("%s",db); }
+        { char db[160]; snprintf(db,sizeof(db),"constant exceeds 32 bit (val=%lld hex=0x%llx at %s:%d)",(long long)wc,(unsigned long long)wc,file?file->filename:"?",file?file->line_num:-1); tcc_error("%s",db); }
     return c;
 }
 
