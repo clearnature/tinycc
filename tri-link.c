@@ -372,7 +372,26 @@ static int tri_build_image(TCCState *s1, TriObjImage *img)
     img->main_addr = main_addr;
     for (i = 0; i < nsegc; i++)
         img->seg[i] = segs[i];
-    return 0;
+        if (getenv("A1_SYM")) {
+        Section *symtab = NULL;
+        int k, nsym;
+        for (i = 0; i < s1->nb_sections; i++) {
+            Section *sec = s1->sections[i];
+            if (sec && sec->sh_type == SHT_SYMTAB) { symtab = sec; break; }
+        }
+        if (symtab && symtab->link >= 0) {
+            Section *strtab = symtab->link;   /* link 字段是 strtab 指针 */
+            nsym = symtab->data_offset / sizeof(ElfSym);
+            for (k = 1; k < nsym; k++) {
+                ElfSym *esym = (ElfSym *)symtab->data + k;
+                const char *nm = strtab ? (const char *)strtab->data + esym->st_name : "?";
+                if (esym->st_shndx && esym->st_value)
+                    fprintf(stderr, "[A1SYM] %s = %lld\n", nm,
+                            (long long)tri_sym_final(s1, k, 0));
+            }
+        }
+    }
+return 0;
 }
 
 /* ---- writer 1：TRV1（VM 直载格式；与 0.1.44 输出逐字节一致） ---- */

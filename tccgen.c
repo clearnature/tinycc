@@ -3581,12 +3581,13 @@ op_err:
 static void binint_canon_runtime(int n, int uns, int from_native);
 static uint64_t tri_canon64(uint64_t a, int n, int uns);
 static int tri_binint_fold(int op, int n, int uns, CType *rt);
+static void binint_sext_runtime(int wn, int n);
 static void binint_to_native_index(void);
 
 static void gen_binop(int op)
 {
     int t1 = vtop[-1].type.t, t2 = vtop[0].type.t;
-    int n, uns, nargs = 3, invert = 0, swap = 0, cmp;
+    int n, uns, nargs = 3, invert = 0, swap = 0, cmp, w1o;
     const char *helper;
     CType rt;
 
@@ -3628,6 +3629,7 @@ static void gen_binop(int op)
     n = binint_width(t1);
     uns = !!(t1 & VT_UNSIGNED);
     rt = vtop[-1].type;
+    w1o = n;   /* 提升前左宽（混合宽度重编码用） */
     if (IS_BININT(t2) && op != TOK_SHL && op != TOK_SHR && op != TOK_SAR) {
         int w2 = binint_width(t2), u2 = !!(t2 & VT_UNSIGNED);
         int u1 = uns, w1 = n;
@@ -3668,6 +3670,63 @@ static void gen_binop(int op)
                 binint_canon_runtime(n, uns, 1);
             }
             vtop->type = rt;
+        }
+    }
+    /* P0-1/W2 混合宽度重编码（raw 域）：两个 _BinInt 提升到公共宽度 n
+       后，有符号语义下窄侧 raw 须按值语义 sext 到宽侧——_BitInt(8)
+       a=240 与 -16（raw32=4294967280）都是 -16，直接比数值 240 !=
+       4294967280 全错（bi2 实证 exit=3）。无符号提升时窄 raw 恒等（值
+       mod 2^n = raw）；混合符号性时窄侧恒为 unsigned 同理恒等——只有
+       「两侧有符号、宽度不同」需要 sext。常量在编译期重编码（顺带修正
+       tri_binint_fold 同源缺陷：fold 直接 canon64 窄 raw 不做值语义）。 */
+    if (IS_BININT(t2) && op != TOK_SHL && op != TOK_SHR && op != TOK_SAR
+        && !uns) {
+        int w2 = binint_width(t2);
+        if (w2 < n && !(t2 & VT_UNSIGNED)) {
+            if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+                uint64_t a = (uint64_t)vtop->c.i;
+                if (w2 < 64)
+                    a &= (((uint64_t)1 << w2) - 1);
+                if (w2 > 0 && (a >> (w2 - 1)) & 1)
+                    a -= (uint64_t)1 << w2;      /* int64 有符号值 */
+                vtop->r &= ~VT_BIGLIT;
+                vtop->c.i = (int64_t)tri_canon64(a, n, 0);
+                vtop->r = VT_CONST;
+            } else {
+                gv(RC_INT);
+                vpushi(w2);
+                vpushi(n);
+                vpush_helper_name("__bin_sext");
+                vrott(4);
+                gfunc_call(3);
+                vpushi(0);
+                vtop->r = REG_IRET;
+            }
+            vtop->type = rt;
+        }
+        if (w1o < n && !(t1 & VT_UNSIGNED)) {
+            vswap();
+            if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+                uint64_t a = (uint64_t)vtop->c.i;
+                if (w1o < 64)
+                    a &= (((uint64_t)1 << w1o) - 1);
+                if (w1o > 0 && (a >> (w1o - 1)) & 1)
+                    a -= (uint64_t)1 << w1o;
+                vtop->r &= ~VT_BIGLIT;
+                vtop->c.i = (int64_t)tri_canon64(a, n, 0);
+                vtop->r = VT_CONST;
+            } else {
+                gv(RC_INT);
+                vpushi(w1o);
+                vpushi(n);
+                vpush_helper_name("__bin_sext");
+                vrott(4);
+                gfunc_call(3);
+                vpushi(0);
+                vtop->r = REG_IRET;
+            }
+            vtop->type = rt;
+            vswap();
         }
     }
     cmp = TOK_ISCOND(op);
@@ -3893,8 +3952,11 @@ static uint64_t tri_canon64(uint64_t a, int n, int uns)
         return a;
     m = (uint64_t)1 << n;
     u = a % m;
-    if (!uns && (u >> (n - 1)) & 1)
-        u |= ~(m - 1);
+    /* 40-trit 语义修订（P0-1/W2 根因）：不符号扩展到 64 位——2^64−16 之类的
+     * 规范值超 3^40−1 单字上界，存入 guest word 即回绕成确定性垃圾
+     * （_BitInt(8) a=240 曾存成 0xD6E017CF = 三值 −16 word 的低 32 位）。
+     * canonical raw 恒为 0..2^n-1 ⊂ 0..3^40-1，域内恒可存；符号解释在
+     * 读路径 __bin_to_native/__bin_cmps（二者均带 n 参数）。 */
     return u;
 }
 
@@ -4000,6 +4062,19 @@ static void binint_canon_runtime(int n, int uns, int from_native)
     vtop->r = REG_IRET;
 }
 
+/* 混合宽度值语义重编码（P0-1/W2）：窄 _BinInt raw 按有符号值语义
+ * sext 到宽侧（raw240(8) = −16 → raw4294967280(32)）。 */
+static void binint_sext_runtime(int wn, int n)
+{
+    vpushi(wn);
+    vpushi(n);
+    vpush_helper_name("__bin_sext");
+    vrott(4);
+    gfunc_call(3);
+    vpushi(0);
+    vtop->r = REG_IRET;
+}
+
 /* 指针索引：_BinInt 规范 raw 先转原生有符号 40-trit，否则负数在
    strip 宽度位后会被当巨大正数。 */
 static void binint_to_native_value(void)
@@ -4069,8 +4144,20 @@ static void binint_cast(CType *type)
         return;
     }
     if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == VT_CONST) {
+        uint64_t av = (uint64_t)vtop->c.i;
+        /* P0-1/W2：源 _BinInt 窄 raw + 目标有符号宽 → 先按源宽度值语义
+           展开（raw240(8) = −16 → raw4294967280(32)）再 canon；源无符号
+           时值恒非负、raw 恒等，无需展开。 */
+        if (IS_BININT(vtop->type.t) && !uns
+            && !(vtop->type.t & VT_UNSIGNED)) {
+            int ws = binint_width(vtop->type.t);
+            if (ws < 64)
+                av &= (((uint64_t)1 << ws) - 1);
+            if (ws > 0 && (av >> (ws - 1)) & 1)
+                av -= (uint64_t)1 << ws;
+        }
         vtop->r &= ~VT_BIGLIT;
-        vtop->c.i = tri_canon64((uint64_t)vtop->c.i, n, uns);
+        vtop->c.i = (int64_t)tri_canon64(av, n, uns);
         vtop->r = VT_CONST;
         vtop->type = *type;
         return;
@@ -4083,6 +4170,10 @@ static void binint_cast(CType *type)
         it.ref = NULL;
         gen_cast(&it);
     }
+    if (IS_BININT(vtop->type.t) && !uns
+        && !(vtop->type.t & VT_UNSIGNED)
+        && binint_width(vtop->type.t) < n)
+        binint_sext_runtime(binint_width(vtop->type.t), n);
     binint_canon_runtime(n, uns, !IS_BININT(vtop->type.t));
     vtop->type = *type;
 }
