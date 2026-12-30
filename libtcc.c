@@ -1238,7 +1238,10 @@ ST_FUNC int tcc_add_file_internal(TCCState *s1, const char *filename, int flags)
      * 实测 preset 分支误判——.c 文件被送 load_elf 报 unrecognized）。
      * guess 只该被「显式 BIN」挡住（-x b / .o 等），扩展名猜测无条件服务
      * 源文件。 */
-    if (0 == (flags & AFF_TYPE_BIN))
+    /* S2/B1：TriRV C 的 & 是逐 trit 本征（非二进制位），位测试改除法取模
+     *（flags/64 % 2 == BIN 位），三值 word 域内精确——实测 flags=16 曾误判
+     *（三值 AND(16,64)=10≠0，P0-1 定案）。 */
+    if (0 == ((flags / AFF_TYPE_BIN) % 2))
         flags |= guess_filetype(filename);
 
     /* ignore binary files with -E */
