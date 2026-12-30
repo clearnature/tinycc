@@ -1235,7 +1235,11 @@ ST_FUNC int tcc_add_file_internal(TCCState *s1, const char *filename, int flags)
         filename = buf;
 #endif
 
-    if (0 == (flags & AFF_TYPE_MASK))
+    /* S2（P0-1/W2 续）：AFF_TYPE_MASK 含 0x10 位污染（TriRV 移植位定义
+     * 实测 preset 分支误判——.c 文件被送 load_elf 报 unrecognized）。
+     * guess 只该被「显式 BIN」挡住（-x b / .o 等），扩展名猜测无条件服务
+     * 源文件。 */
+    if (0 == (flags & AFF_TYPE_BIN))
         flags |= guess_filetype(filename);
 
     /* ignore binary files with -E */
