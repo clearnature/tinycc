@@ -1969,8 +1969,13 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             optarg = r1;
             /* binary_c profile：显式 int 转换，避免 _BinChar/_BinInt 混合
                比较走未定义路径。 */
-            if (((int)popt->flags & TCC_OPTION_HAS_ARG) != 0) {
-                if ((int)*r1 == 0 && !((int)popt->flags & TCC_OPTION_NOSEP)) {
+            /* S2/B1 根因修复：TriRV C 的 & 是逐 trit min——(flags & 2) 对
+               flags=1（仅 HAS_ARG）判 1≠0 假阳性 → NOSEP 误判 → optarg 不消耗
+               → "-o tmp/x.trv" 的 tmp/x.trv 被当输入文件 → tcc_add_binary 读
+               ELF 死循环（seed 编译任何文件都卡死的真实根因，-o 三态对照实锤）。
+               位测试改除法取模：标准 C、三值 word 域内精确、不依赖 helper。 */
+            if (((int)popt->flags % 2) != 0) {               /* HAS_ARG=0x1 */
+                if ((int)*r1 == 0 && ((int)popt->flags / 2) % 2 == 0) {   /* NOSEP=0x2 */
                     if (optind >= argc)
                         return tcc_error_noabort("argument to '%s' is missing", r);
                     optarg = argv[optind++];
