@@ -115,6 +115,7 @@ static CString initstr;
 
 /* B2.2a/B2.2b：binary-int / binary-char 试验 profile。 */
 ST_DATA int tri_binary_int;
+ST_DATA int tri_host_c_mode;   /* S2/B1：HOST_C TU（__TRIRV_HOST_C__）位运算=二进制 helper（正交于 tri_binary_int 的整型表示维度） */
 ST_DATA int tri_binary_char;
 static int tri_binary_int_init;
 ST_FUNC void tri_lang_mode_reset(void) { tri_binary_int_init = 0; tri_binary_int = 0; }
@@ -6305,6 +6306,7 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
     if (tri_binary_int
         && define_find(tok_alloc_const("__TRIRV_NO_BINARY_INT__")))
         tri_binary_int = 0;
+    tri_host_c_mode = !!define_find(tok_alloc_const("__TRIRV_HOST_C__"));   /* seed 自身源码 TU 标志 */
     type_found = 0;
     typespec_found = 0;
     auto_seen = 0;
