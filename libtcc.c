@@ -833,8 +833,10 @@ static int tcc_compile(TCCState *s1, int filetype, const char *str, int fd)
             tcc_preprocess(s1);
         } else {
             tccelf_begin_file(s1);
-            if (filetype & (AFF_TYPE_ASM | AFF_TYPE_ASMPP)) {
-                tcc_assemble(s1, !!(filetype & AFF_TYPE_ASMPP));
+            /* S2/B1 根因#2：三值 & | 致 filetype=1(C) 被 min(1,4)=1 判为汇编。
+               ASM=2 ASMPP=4，除法取模精确。 */
+            if ((filetype / 2) % 2 || (filetype / 4) % 2) {
+                tcc_assemble(s1, !!((filetype / 4) % 2));
             } else {
                 tccgen_compile(s1);
             }
@@ -1246,21 +1248,18 @@ ST_FUNC int tcc_add_file_internal(TCCState *s1, const char *filename, int flags)
 
     /* ignore binary files with -E */
     if (s1->output_type == TCC_OUTPUT_PREPROCESS
-        && (flags & AFF_TYPE_BIN))
+        && (flags / 64) % 2)
         return 0;
 
     /* open the file */
     fd = _tcc_open(s1, filename);
     if (fd < 0) {
-        if (flags & AFF_PRINT_ERROR)
+        if ((flags / 16) % 2)
             tcc_error_noabort("file '%s' not found", filename);
         return FILE_NOT_FOUND;
     }
 
-    if ((flags & AFF_TYPE_BIN)
-        && !(PATHCMP(tcc_fileextension(filename), ".c") == 0
-             || PATHCMP(tcc_fileextension(filename), ".h") == 0
-             || PATHCMP(tcc_fileextension(filename), ".i") == 0))
+    if ((flags / 64) % 2)     /* AFF_TYPE_BIN=0x40，三值 & 根因族（ext 防护随根因修复退役） */
         return tcc_add_binary(s1, flags, filename, fd);   /* S2：.c/.h/.i 源文件强制 compile——BIN 位污染实测绕过 guess（探针链 docs/P0-1） */
 
     dynarray_add(&s1->target_deps, &s1->nb_target_deps, tcc_strdup(filename));
@@ -1284,9 +1283,9 @@ static int tcc_add_library_internal(TCCState *s1, const char *fmt,
         if (ret != FILE_NOT_FOUND)
             return ret;
     }
-    if (flags & AFF_PRINT_ERROR)
+    if ((flags / 16) % 2)
         tcc_error_noabort("%s '%s' not found",
-            flags & AFF_TYPE_LIB ? "library" : "file", filename);
+            (flags / 8) % 2 ? "library" : "file", filename);
     return FILE_NOT_FOUND;
 }
 

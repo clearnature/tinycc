@@ -118,7 +118,20 @@ ST_DATA int tri_binary_int;
 ST_DATA int tri_host_c_mode;   /* S2/B1：HOST_C TU（__TRIRV_HOST_C__）位运算=二进制 helper（正交于 tri_binary_int 的整型表示维度） */
 ST_DATA int tri_binary_char;
 static int tri_binary_int_init;
-ST_FUNC void tri_lang_mode_reset(void) { tri_binary_int_init = 0; tri_binary_int = 0; }
+ST_FUNC void tri_lang_mode_reset(void)
+{
+    tri_binary_int_init = 0;
+    tri_binary_int = 0;
+    /* S2/B1 根因：HOST_C 是编译期已知的 TU 静态属性（-D__TRIRV_HOST_C__），
+       必须在 TU 开始时立即置位——此前在 parse_btype 延迟置位，导致 main 内
+       tcc_set_output_type→new_section 等「解析前运行」的代码 & 仍走三值本征
+       （sh_flags & SHF_PRIVATE 全假阳性 → 所有 section 进 priv → 后续死循环）。 */
+#ifdef __TRIRV_HOST_C__
+    tri_host_c_mode = 1;
+#else
+    tri_host_c_mode = 0;
+#endif
+}
 
 
 static struct switch_t {
@@ -6306,7 +6319,6 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
     if (tri_binary_int
         && define_find(tok_alloc_const("__TRIRV_NO_BINARY_INT__")))
         tri_binary_int = 0;
-    tri_host_c_mode = !!define_find(tok_alloc_const("__TRIRV_HOST_C__"));   /* seed 自身源码 TU 标志 */
     type_found = 0;
     typespec_found = 0;
     auto_seen = 0;
