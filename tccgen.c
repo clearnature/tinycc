@@ -18,9 +18,9 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
-/* TriRV 对齐 = 9 tryte（非 2 的幂）——掩码圆整 (c+a-1)&-a 对 a=9 清 bit3
+/* TriRV 对齐 = 8 tryte（2 的幂）——掩码圆整 (c+a-1)&-a 对 a=8 清 bit3
    而非圆整（struct{char c; int *p} 的 p 曾落 offset 1/8），必须整除式圆整。
-   拍板 2026-11-21：成员起始一律 9-对齐、尺寸 9-圆整（ABI §6 = trirv_cc 现状） */
+   拍板 2026-11-21：成员起始一律 word-对齐、尺寸 word-圆整（ABI §6 = trirv_cc 现状；40-trit 后为 8） */
 #ifdef TCC_TARGET_TRIRV
 #define TRI_ALIGN_UP(c, a)   ((((c) + (a) - 1) / (a)) * (a))
 #define TRI_ALIGN_DOWN(c, a) ((c) - ((((c) % (a)) + (a)) % (a)))
@@ -120,7 +120,7 @@ static struct switch_t {
     struct case_t {
         int64_t v1, v2;
 #ifdef TCC_TARGET_TRIRV
-        /* P2a：45-trit case 域。q 是 raw 字域 [0,3^45)；b 标记端点
+        /* P2a：40-trit case 域。q 是 raw 字域 [0,3^40)；b 标记端点
            来自 BIGLIT（需经侧表物化，不能用 64-bit vpush64）。 */
         tri_u128 q1, q2;
         int b1, b2;
@@ -2444,10 +2444,10 @@ static uint64_t value64(uint64_t l1, int t)
         || (PTR_SIZE == 8 && (t & VT_BTYPE) == VT_PTR))
         return l1;
 #if defined TCC_TARGET_TRIRV
-    /* TriRV int = 45 trit（全域 ≈2.95e21）> 2^32：VT_INT 常量不截 32 位——
+    /* TriRV int = 40 trit（全域 ≈1.2e19）> 2^32：VT_INT 常量不截 32 位——
        保持词法的 64 位值（覆盖 |v| < 2^63 ≈ 3^38.7；超限字面量在 tccpp 词法
        int64 上限诚实失败，>2^63 特殊值常量由 musl_tri 惰性运行时计算）。
-       坑实录：曾 32 位截断——strtod_tri 的 10^16/3^34 系数全错（T-2.4 暴露，
+       坑实录：曾 32 位截断——strtod_tri 的 10^16/3^28 系数全错（T-2.4 暴露，
        trirv_cc 同源码 oracle 全对——差异即此）。gen_opic 折叠仍 uint64
        （§1.3 LP32 折叠拍板不变：分歧仅大数乘溢出场景，比 32 位截断严格更好）。 */
     if ((t & VT_BTYPE) == VT_INT)
@@ -2472,17 +2472,17 @@ static int gen_opic_lt(uint64_t a, uint64_t b)
 
 #if defined TCC_TARGET_TRIRV
 /* 三值本征常量折叠辅助（2026-11-22 方言拍板，方案 A 折叠退役）：
- * 45-trit 域逐 trit 运算，__int128 全域（3^45 ≈ 2.95e21 < 2^96）。
- * 负 int64 常量先映回 raw（+3^45）。结果 ≥ 2^63 装不回 CValue.i，
+ * 40-trit 域逐 trit 运算，__int128 全域（3^40 ≈ 1.2e19 < 2^64，u64 亦可容）。
+ * 负 int64 常量先映回 raw（+3^40）。结果 ≥ 2^63 装不回 CValue.i，
  * 由调用方回退 general_case（寄存器全域运行时）。 */
-#define TRI_FOLD_P45 tri_u128_make(0xa0u, 0x275329fd09495753ULL)
+#define TRI_FOLD_MOD tri_u128_make(0u, 0xa8b8b452291fe820ULL + 1u) /* 3^40 */
 #define TRI_U3 tri_u128_from_u64(3)
 
 static tri_u128 tri_fold_raw(int64_t v)
 {
     tri_u128 r = tri_u128_from_i64(v);
     if (v < 0)
-        r = tri_u128_add(r, TRI_FOLD_P45);
+        r = tri_u128_add(r, TRI_FOLD_MOD);
     return r;
 }
 
@@ -2526,8 +2526,8 @@ static void gen_opic(int op)
     int t1 = v1->type.t & VT_BTYPE;
     int t2 = v2->type.t & VT_BTYPE;
 #ifdef TCC_TARGET_TRIRV
-    /* >2^64 的 45-trit 字面量不在 64-bit 常量槽里：一律回退运行时，
-       由后端 load() 物化 raw 字、ISA 的 45-trit 加减乘除/比较处理。
+    /* >2^63 的 40-trit 字面量不在带符号 64-bit 常量槽里：一律回退运行时，
+       由后端 load() 物化 raw 字、ISA 的 40-trit 加减乘除/比较处理。
        常量折叠不得读 c.i（那是侧表索引）。 */
     if ((v1->r | v2->r) & VT_BIGLIT)
         goto general_case;
@@ -2542,6 +2542,69 @@ static void gen_opic(int op)
     int r;
 
     if (c1 && c2) {
+#if defined TCC_TARGET_TRIRV
+        /* ADR-01 v2：2^63..3^40 的常量是 raw 字（mod 3^40），二进制 u64
+           折叠语义错误（(3^40-1)+1 应 ≡ 0；u64 折叠得 3^40≠0 实证）。
+           这类操作数一律按三值域（原生有符号 40-trit）折叠。 */
+        if ((uint64_t)v1->c.i >= ((uint64_t)1 << 63)
+            || (uint64_t)v2->c.i >= ((uint64_t)1 << 63)) {
+            /* 无符号类型的 c.i ≥2^63 是 raw 位模式本身；有符号类型经
+               gen_cast 规范化后是原生负值 → tri_fold_raw 映回 raw。 */
+            tri_u128 A = (v1->type.t & VT_UNSIGNED)
+                ? tri_u128_from_u64((uint64_t)v1->c.i)
+                : tri_fold_raw((int64_t)v1->c.i);
+            tri_u128 B = (v2->type.t & VT_UNSIGNED)
+                ? tri_u128_from_u64((uint64_t)v2->c.i)
+                : tri_fold_raw((int64_t)v2->c.i);
+            long long na, nb;
+            na = tri_u128_to_i64(
+                tri_u128_cmpu(A, tri_u128_from_u64(0x545c5a29148ff410ULL)) > 0
+                ? tri_u128_sub(A, TRI_FOLD_MOD) : A);
+            nb = tri_u128_to_i64(
+                tri_u128_cmpu(B, tri_u128_from_u64(0x545c5a29148ff410ULL)) > 0
+                ? tri_u128_sub(B, TRI_FOLD_MOD) : B);
+            tri_u128 halfv = tri_u128_from_u64(0x545c5a29148ff410ULL); /* (3^40-1)/2 */
+            #define TRI_NATIVE_FROM(x) (tri_u128_to_i64(                 tri_u128_cmpu((x), halfv) > 0                 ? tri_u128_sub((x), TRI_FOLD_MOD) : (x)))
+            #define TRI_TO_NATIVE(x) (tri_u128_to_i64(                 tri_u128_cmpu((x), halfv) > 0                 ? tri_u128_sub((x), TRI_FOLD_MOD) : (x)))
+            switch (op) {
+            case '+': case '-': case '*': {
+                tri_u128 P = (op == '+')
+                    ? tri_u128_add(A, B)
+                    : (op == '-') ? tri_u128_sub(A, B)
+                    : tri_u128_mul(tri_u128_from_i64(na), tri_u128_from_i64(nb));
+                    P = tri_u128_umod(P, TRI_FOLD_MOD);
+                l1 = (uint64_t)TRI_TO_NATIVE(P);
+                break;
+            }
+            case '/': case TOK_PDIV:
+                if (nb == 0) goto general_case;
+                l1 = (uint64_t)(na / nb); break;
+            case '%': case TOK_UMOD:
+                if (nb == 0) goto general_case;
+                l1 = (uint64_t)(na % nb); break;
+            case TOK_EQ: l1 = na == nb; break;
+            case TOK_NE: l1 = na != nb; break;
+            case TOK_LT: l1 = na < nb; break;
+            case TOK_GT: l1 = na > nb; break;
+            case TOK_LE: l1 = na <= nb; break;
+            case TOK_GE: l1 = na >= nb; break;
+            case TOK_ULT: l1 = tri_u128_cmpu(A, B) < 0; break;
+            case TOK_UGE: l1 = tri_u128_cmpu(A, B) >= 0; break;
+            case TOK_ULE: l1 = tri_u128_cmpu(A, B) <= 0; break;
+            case TOK_UGT: l1 = tri_u128_cmpu(A, B) > 0; break;
+            default: goto general_case;
+            }
+            /* 有符号结果类型：value64 会按位模式取回；无符号结果若 raw ≥ 2^63
+               装不回带符号语义槽 → 回退运行时（load() 全域物化）。 */
+            if ((v1->type.t & VT_UNSIGNED)
+                && l1 >= ((uint64_t)1 << 63))
+              goto general_case;
+            v1->c.i = value64(l1, v1->type.t);
+            v1->r |= v2->r & VT_NONCONST;
+            vtop--;
+            goto folded_done;
+        }
+#endif
         switch(op) {
         case '+': l1 += l2; break;
         case '-': l1 -= l2; break;
@@ -2586,7 +2649,7 @@ static void gen_opic(int op)
             }
             break;
 #if defined TCC_TARGET_TRIRV
-        /* 三值本征移位：<< = ×3^k mod 3^45，>> 无符号 = raw ÷3^k，>> 有符号
+        /* 三值本征移位：<< = ×3^k mod 3^40，>> 无符号 = raw ÷3^k，>> 有符号
            = ÷3^k 向零截断（≡ 除法口径，后端 SRAI 同语义）。k ≤ 44 折叠；
            k ≥ 45 回退后端（k∈[45,4096] 发 0/符号，>4096 编译期报错）。 */
         case TOK_SHL:
@@ -2594,7 +2657,7 @@ static void gen_opic(int op)
             {
                 tri_u128 rr = tri_u128_mul(tri_fold_raw((int64_t)l1),
                                            tri_pow3((int)l2));
-                rr = tri_u128_umod(rr, TRI_FOLD_P45);
+                rr = tri_u128_umod(rr, TRI_FOLD_MOD);
                 if (tri_u128_cmpu(rr, tri_u128_shl(tri_u128_from_u64(1), 63)) >= 0)
                     goto general_case;
                 l1 = tri_u128_to_u64(rr);
@@ -2636,6 +2699,7 @@ static void gen_opic(int op)
         v1->c.i = value64(l1, v1->type.t);
         v1->r |= v2->r & VT_NONCONST;
         vtop--;
+        goto folded_done;
     } else {
         /* if commutative ops, put c2 as constant */
         if (c1 && (op == '+' || op == '&' || op == '^' || 
@@ -2734,6 +2798,9 @@ static void gen_opic(int op)
         if (vtop->r == VT_CONST)
             vtop->r |= VT_NONCONST; /* is const, but only by optimization */
     }
+    return;
+folded_done:
+    vtop->type.t &= ~(VT_QUAL|VT_ARRAY|VT_TLS);
 }
 
 #if defined TCC_TARGET_X86_64 || defined TCC_TARGET_I386 || defined TCC_TARGET_ARM64 \
@@ -3253,7 +3320,7 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
         }
     } else if (IS_BININT(t1) || IS_BININT(t2)) {
         /* binary_c：?: 等普通类型组合也要保留 _BinInt 宽度/符号，
-           否则分支常量被当原生 45-trit int 重解释。 */
+           否则分支常量被当原生 40-trit int 重解释。 */
         int w1 = IS_BININT(t1) ? binint_width(t1) : 32;
         int w2 = IS_BININT(t2) ? binint_width(t2) : 32;
         int u1 = IS_BININT(t1) ? !!(t1 & VT_UNSIGNED) : !!(t1 & VT_UNSIGNED);
@@ -3912,7 +3979,7 @@ static void binint_canon_runtime(int n, int uns, int from_native)
     vtop->r = REG_IRET;
 }
 
-/* 指针索引：_BinInt 规范 raw 先转原生有符号 45-trit，否则负数在
+/* 指针索引：_BinInt 规范 raw 先转原生有符号 40-trit，否则负数在
    strip 宽度位后会被当巨大正数。 */
 static void binint_to_native_value(void)
 {
@@ -3921,7 +3988,7 @@ static void binint_to_native_value(void)
         && !(vtop->r & VT_BIGLIT)) {
         /* 常量必须在编译期折叠：静态初始化器（如 offsetof）不允许
            退化成 __bin_to_native 调用。raw 为 n 位二补码，先按符号
-           扩展成原生 45-trit 值。 */
+           扩展成原生 40-trit 值。 */
         uint64_t u = (uint64_t)vtop->c.i;
         if (!(vtop->type.t & VT_UNSIGNED) && n < 64) {
             uint64_t m = (uint64_t)1 << n;
@@ -3935,7 +4002,7 @@ static void binint_to_native_value(void)
         return;
     }
     if (vtop->type.t & VT_UNSIGNED) {
-        /* raw 0..2^n-1 < 3^45；直接重标为原生无符号 45-trit。 */
+        /* raw 0..2^n-1 < 3^40；直接重标为原生无符号 40-trit。 */
         vtop->type.t = VT_LLONG | VT_UNSIGNED;
         return;
     }
@@ -4081,7 +4148,7 @@ static void gen_cast(CType *type)
 #ifdef TCC_TARGET_TRIRV
     if (IS_BINCHAR(vtop->type.t) && !IS_BINCHAR(type->t)) {
         /* 先按 _BinChar 的 2-tryte 容器装载，再按 int 使用；
-           否则 gv 会按目标 int 的 9-tryte 尺寸整字读。 */
+           否则 gv 会按目标 int 的 8-tryte 尺寸整字读。 */
         gv(RC_INT);
         vtop->type.t = VT_INT | VT_UNSIGNED;
         vtop->type.ref = NULL;
@@ -4099,7 +4166,7 @@ static void gen_cast(CType *type)
         return;
     }
     /* 源 _BinInt/_BitInt → 原生整数/指针：先把二进制 raw 还原成
-       45-trit 有符号值；否则 (int)(_BitInt(4)9) 得到 2^64-7。 */
+       40-trit 有符号值；否则 (int)(_BitInt(4)9) 得到 2^64-7。 */
     if (IS_BININT(vtop->type.t) && !is_float(type->t)) {
         binint_to_native_value();
     }
@@ -4123,11 +4190,11 @@ static void gen_cast(CType *type)
             return;
         }
         if (bbt != VT_FLOAT && bbt != VT_DOUBLE && bbt != VT_LDOUBLE) {
-            /* 9-tryte 容器/指针：45-trit raw 字不变，仅改类型 */
+            /* 8-tryte 容器/指针：40-trit raw 字不变，仅改类型 */
             vtop->type = *type;
             return;
         }
-        /* 浮点目标：先把 BIGLIT 物化成整数寄存器（raw 45-trit），
+        /* 浮点目标：先把 BIGLIT 物化成整数寄存器（raw 40-trit），
            清掉 BIGLIT 后走常规 gen_cvt_itof（FCVT.F）路径。 */
         vtop->type.t = VT_INT;
         gv(RC_INT);
@@ -4142,7 +4209,7 @@ static void gen_cast(CType *type)
 again:
     /* TriRV：__tint2 与 int 同 BTYPE 槽（掩码后相等）但容器宽不同（4 vs 9
        tryte）——修饰位有差异时必须进转换体，否则左值被静默重打类型后按
-       新容器宽读内存（(int)arr[1] 实证读 9 tryte 越槽界）。 */
+       新容器宽读内存（(int)arr[1] 实证读 8 tryte 越槽界）。 */
     if (sbt != dbt || (((vtop->type.t ^ type->t) & VT_TINT2)
                        && !IS_TRITN(vtop->type.t) && !IS_TRITN(type->t))) {
         sf = is_float(sbt);
@@ -4204,10 +4271,21 @@ error:
                     else
                         vtop->c.i = (int64_t)vtop->c.ld;
                 }
-                else if (sbt_bt == VT_LLONG || (PTR_SIZE == 8 && sbt == VT_PTR))
-                    ;
+                else if (sbt_bt == VT_LLONG || (PTR_SIZE == 8 && sbt == VT_PTR)) {
 #if defined TCC_TARGET_TRIRV
-                /* 源端 VT_INT 同 value64：不截 32 位（45-trit 域） */
+                    /* TriRV：u64 大常量（2^63..3^40）转有符号 64 位时，按 word
+                       语义把 c.i 规范化为原生 40-trit 有符号值（w mod 3^40，即
+                       w-3^40）。否则下游 load()/init_putv 把 (int64)c.i 当负数
+                       +3^40，物化成错误字（`long x=12157665459056928800;` 实证
+                       x=+5.87e18 而非 -1）。 */
+                    if (!(dbt & VT_UNSIGNED) && (sbt & VT_UNSIGNED)
+                        && (uint64_t)vtop->c.i >= (uint64_t)1 << 63)
+                        vtop->c.i = (int64_t)((uint64_t)vtop->c.i
+                                              - ((uint64_t)0xa8b8b452291fe820ULL + 1u));
+#endif
+                }
+#if defined TCC_TARGET_TRIRV
+                /* 源端 VT_INT 同 value64：不截 32 位（40-trit 域） */
                 else if (sbt_bt == VT_INT)
                     ;
 #endif
@@ -4227,7 +4305,7 @@ error:
                        击穿；char 57 碰巧再掩无害，5e9 被截成 705032704）。
                        char/short = tryte 域（拍板 2026-11-21：mod 243/59049，
                        unsigned 0..242 / signed -121..121，与硬件 SB/LB/LBU、
-                       trirv_cc、charsign 契约一致）；VT_INT = 45-trit 全域不掩码
+                       trirv_cc、charsign 契约一致）；VT_INT = 40-trit 全域不掩码
                        （同 value64）。 */
                     if (dbt_bt == VT_BYTE || dbt_bt == VT_SHORT) {
                         long long mod = dbt_bt == VT_BYTE ? 243 : 59049;
@@ -4282,10 +4360,10 @@ error:
 
         if (df && IS_BININT(vtop->type.t)) {
             /* _BinInt → float：
-               - 无符号：raw 0..2^n-1 < 3^45，重标 VT_LLONG 后 FCVT.F 直接读值；
+               - 无符号：raw 0..2^n-1 < 3^40，重标 VT_LLONG 后 FCVT.F 直接读值；
                - 有符号：canonical raw 是 64-bit 二补码（-1 = 2^64-1），
-                 必须先 __bin_to_native 转原生 45-trit 有符号值，否则
-                 FCVT.F 把 2^64-1 当 +1.8e19。tri_tf45_raw 的
+                 必须先 __bin_to_native 转原生 40-trit 有符号值，否则
+                 FCVT.F 把 2^64-1 当 +1.8e19。tri_tf40_raw 的
                  `(long double)e`（e 为负指数）曾因此把 powl(3,e) 推成
                  溢出，0.5/0.1/1e-300 常量全部 e-underflow。 */
             if (!(vtop->type.t & VT_UNSIGNED)) {
@@ -4319,7 +4397,7 @@ error:
             goto error;
 
 #if defined TCC_TARGET_TRIRV
-        /* __tint2(4 tryte) 与 int(9 tryte) 同 BTYPE 槽（VT_INT|VT_TINT2）：
+        /* __tint2(4 tryte) 与 int(8 tryte) 同 BTYPE 槽（VT_INT|VT_TINT2）：
            修饰位存在差异时，「同尺寸短路」与「左值重打类型」都不成立——
            重打后按新容器宽读内存会越过 4-tryte 槽界（(int)arr[1] 实证读 9
            tryte 带进垃圾）。显式分派：
@@ -4442,14 +4520,14 @@ error:
 #endif
 #if defined TCC_TARGET_TRIRV
         if (dbt_bt == VT_INT && (ss == 8 || ss == 9)) {
-            /* TriRV：int/long/long long/ptr 同宽（9 tryte = 45 trit）——
+            /* TriRV：int/long/long long/ptr 同宽（8 tryte = 40 trit）——
                LLONG→INT、**PTR→LONG** 窄化均无操作（类宽只是内部记账口径，
                btype_size(VT_LLONG)=8 / btype_size(VT_PTR)=PTR_SIZE=9 两种
                记账都要截走）。坑实录：上游 32 位域的 <<(ss-ds)*8 / SAR / SHR
                序列在此域 = ×2^32 后回绕毁值（字面量 >2^31 触发 LLONG 提升
                即踩：d1*10000000000000 → int prod → prod%242 全错）；
                (long)buf 指针实参走 ss=9 路径 ×3^40÷3^40 回绕毁地址
-               （__tri_syscall 对接面实证——地址高位被 mod 3^45 卷走后
+               （__tri_syscall 对接面实证——地址高位被 mod 3^40 卷走后
                ÷3^40 出垃圾，read8 静默 OOB 返 0）。char/short 的 mod
                窄化已被上方 gen_cvt_tri_narrow 分支截走。 */
             goto done;
@@ -4482,13 +4560,13 @@ ST_FUNC int type_size(CType *type, int *a)
         return 2;
     }
     if (IS_BININT(type->t)) {
-        *a = 9;
-        return 9;
+        *a = 8;
+        return 8;
     }
     if (IS_TRITN(type->t)) {
-        /* P5：存储统一 9 tryte；值域由 N 在 cast/赋值时窄化。 */
-        *a = 9;
-        return 9;
+        /* P5：存储统一 8 tryte；值域由 N 在 cast/赋值时窄化。 */
+        *a = 8;
+        return 8;
     }
     bt = type->t & VT_BTYPE;
     if (bt == VT_STRUCT) {
@@ -4528,14 +4606,14 @@ ST_FUNC int type_size(CType *type, int *a)
         *a = 8;
 #endif
 #ifdef TCC_TARGET_TRIRV
-        *a = 9; return 9;                          /* double(TF45)/long long = 9 tryte，9-对齐 */
+        *a = 8; return 8;                          /* double(TF40)/long long = 8 tryte，8-对齐 */
 #endif
         return 8;
     } else if (bt == VT_INT || bt == VT_FLOAT) {
 #ifdef TCC_TARGET_TRIRV
         if (bt == VT_INT && (type->t & VT_TINT2)) { *a = 4; return 4; }  /* __tint2 = 4 tryte（C2 方案 A），4-对齐 */
-        *a = 9; return 9;    /* int/float = 45 trit = 9 tryte，9-对齐（ABI §4：
-                                char 占 1，其余占 9；成员起始一律 9-对齐） */
+        *a = 8; return 8;    /* int/float = 40 trit = 8 tryte，8-对齐（ABI §4：
+                                char 占 1，其余占 8；成员起始一律 8-对齐） */
 #endif
         *a = 4;
         return 4;
@@ -5175,9 +5253,9 @@ static void parse_one_gnu_attribute(int t, AttributeDef *ad)
             if (tok == '(') {
                 next();
 #if defined TCC_TARGET_TRIRV
-                /* TriRV：对齐由 ABI 固定（成员起始/尺寸整除式 9-对齐），
+                /* TriRV：对齐由 ABI 固定（成员起始/尺寸整除式 8-对齐），
                    aligned(N) 属性退化为 no-op——只吃掉 N 与 ')' 不写
-                   a.aligned（属性编码 2^k-only，MAX_ALIGN=9 装不下）；
+                   a.aligned（属性编码 2^k-only，MAX_ALIGN=8 装不下）；
                    tccpp predef 里 max_align_t 的 aligned(16) 由此通过。 */
                 n = expr_const();
                 if (n <= 0)
@@ -5465,11 +5543,11 @@ static void struct_layout(CType *type, AttributeDef *ad)
                     a = 0;
             }
         }
-        /* TriRV 默认成员起始 9 对齐；显式 alignas 用 lcm 保留
-           自然/ABI 对齐并满足请求（如 char _Alignas(8) -> 72）。 */
+        /* TriRV 默认成员起始 8 对齐（word 对齐，ADR-01 v2）；显式 alignas 用
+           lcm 保留自然/ABI 对齐并满足请求（如 char _Alignas(8) -> 8）。 */
 #ifdef TCC_TARGET_TRIRV
         {
-            int base = ((f->type.t & VT_TINT2) && !IS_TRITN(f->type.t)) ? 4 : 9;
+            int base = ((f->type.t & VT_TINT2) && !IS_TRITN(f->type.t)) ? 4 : PTR_SIZE;
             align = a ? tri_lcm(base, a) : base;
         }
 #else
@@ -5489,8 +5567,8 @@ static void struct_layout(CType *type, AttributeDef *ad)
                 c += (bit_pos + 7) >> 3;
 #ifdef TCC_TARGET_TRIRV
 	    /* __tint2（2026-11-23 C2 方案 A）：新档 4-tryte 按自身 4-对齐布局
-	       （无历史结构体包袱）；其余成员仍一律 9-对齐（ABI §6）。 */
-	    c = TRI_ALIGN_UP(c, align);          /* 默认 9；alignas 时为 lcm */
+	       （无历史结构体包袱）；其余成员仍一律 8-对齐（ABI §6）。 */
+	    c = TRI_ALIGN_UP(c, align);          /* 默认 8；alignas 时为 lcm */
 #else
 	    c = (c + align - 1) & -align;
 #endif
@@ -5575,7 +5653,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
 	}
 	{
 	    /* maxalign 是结构体自然对齐贡献：普通 char 仍 1，
-	       __tint2 4；alignas 用 lcm 抬高。不能用成员放置对齐 9，
+	       __tint2 4；alignas 用 lcm 抬高。不能用成员放置对齐 8，
 	       否则 struct{char;__tint2} 的 sizeof 从 8 变 9。 */
 	    int contrib = a ? tri_lcm(natural_align, a) : natural_align;
 	    if (contrib > maxalign)
@@ -5616,7 +5694,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
             a = bt;
     }
 #ifdef TCC_TARGET_TRIRV
-    /* 尺寸按最终对齐圆整；默认 maxalign=9，__tint2 为 4，alignas 可更高。 */
+    /* 尺寸按最终对齐圆整；默认 maxalign=8，__tint2 为 4，alignas 可更高。 */
     c = TRI_ALIGN_UP(c, a);
 #else
     c = (c + a - 1) & -a;
@@ -5813,8 +5891,13 @@ do_decl:
                         ll = tri_u128_to_i64(curq);
                     } else {
                         uint64_t uv = vtop->c.i;
-                        if (eneg) {
-                            ll = -(int64_t)uv;
+                        if (eneg || (!(vtop->type.t & VT_UNSIGNED)
+                                     && (int64_t)uv < 0)) {
+                            /* eneg = 源码显式负号；编译期折叠出的负值
+                               （如 TNOT ~E0 的 c.i = -8）同为有符号语义，
+                               必须走 ll 路径——不得当 raw 大值进 BIGLIT
+                               （40-trit 后 2^64-8 > 3^40 会误报枚举超域）。 */
+                            ll = eneg ? -(int64_t)uv : (int64_t)uv;
                             anyneg = 1;
                             curbig = 0;
                             curidx = -1;
@@ -5869,7 +5952,7 @@ do_decl:
                 if (curbig) {
                     curq = tri_u128_add(curq, tri_u128_from_u64(1));
                     if (tri_u128_cmpu(curq, TRI_WORD_MOD) >= 0)
-                        tcc_error("enum value exceeds 45-trit word");
+                        tcc_error("enum value exceeds 40-trit word");
                     curidx = tri_biglit_add(curq);
                     anybig = 1;
                 } else if (ll == LLONG_MAX) {
@@ -5895,8 +5978,8 @@ do_decl:
             /* set integral type of the enum */
 #ifdef TCC_TARGET_TRIRV
             if (anybig) {
-                /* 45-trit 域：大值统一 VT_INT（9 tryte）；无负小值时取无符号，
-                   避免 3^45-1 被当作负数。 */
+                /* 40-trit 域：大值统一 VT_INT（8 tryte）；无负小值时取无符号，
+                   避免 3^40-1 被当作负数。 */
                 t.t = VT_INT;
                 if (nl >= 0 && !anyneg)
                     t.t |= VT_UNSIGNED;
@@ -6275,7 +6358,7 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
         case TOK_TRITINT:
         {
             /* P5 v2：_TritInt(N)，N∈[1,45]。值域 mod 3^N（有符号时
-             * N-trit 半阈值），存储统一 9 tryte；赋值/显式 cast 窄化。
+             * N-trit 半阈值），存储统一 8 tryte；赋值/显式 cast 窄化。
              * 字段打包到 ceil(N/5) 需新窄容器，暂不做。 */
             int n;
             next();
@@ -6301,7 +6384,7 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
         case TOK_BININT:
         {
             /* B1.1：_BinInt(N)，N∈{8,16,32,64}。值按二进制 raw
-             * 存在 45-trit 字里；运算降级到 __bin_* 运行时。 */
+             * 存在 40-trit 字里；运算降级到 __bin_* 运行时。 */
             int n;
             next();
             skip('(');
@@ -6536,7 +6619,7 @@ the_end:
 #ifdef TCC_TARGET_TRIRV
     /* 方言 ABI §4（trirv-unified-memory-abi.md）：char 占 1，其余占 9。
        tri-tcc 原先沿用上游 short=2 tryte（10 trit），与 trirv_cc 的
-       short≡int（45 trit 单宽）分歧，是第二列最后一个数据模型缺口。
+       short≡int（40 trit 单宽）分歧，是第二列最后一个数据模型缺口。
        源码级 short/short int 一律提升为 int；冲突检查（long short 等）
        在循环内已完成。_BitInt 容器不走此路径。 */
     if ((t & VT_BTYPE) == VT_SHORT && !(t & VT_BINT))
@@ -6775,7 +6858,7 @@ check:
 #ifdef TCC_TARGET_TRIRV
                 int64_t asz;
                 if (vtop->r & VT_BIGLIT)
-                    tcc_error("TriRV: array size exceeds 45-trit limit");
+                    tcc_error("TriRV: array size exceeds 40-trit limit");
                 asz = (int64_t)vtop->c.i;
                 if (asz <= 0 || asz > TRI_MAX_ARRAY_BYTES)
                     tcc_error("TriRV: array size outside [1, %d]",
@@ -7456,8 +7539,8 @@ ST_FUNC void unary(void)
     }
 #ifdef TCC_TARGET_TRIRV
     case TOK_CBIG:
-        /* 45-trit 字面量侧表索引；低 2 位带 u 后缀。raw 值由后端物化。 */
-        /* 方言 int/long/long long 同为 9 tryte；用 VT_INT 让 usual
+        /* 40-trit 字面量侧表索引；低 2 位带 u 后缀。raw 值由后端物化。 */
+        /* 方言 int/long/long long 同为 8 tryte；用 VT_INT 让 usual
            arithmetic conversions 与同宽模型一致（否则 VT_LLONG 的
            伪 rank 会把 unsigned int 比较/除法拖成有符号）。 */
         t = VT_INT | ((tokc.i & 1) ? VT_UNSIGNED : 0);
@@ -8013,7 +8096,7 @@ ST_FUNC void unary(void)
         skip(')');
         break;
     case TOK_builtin_va_start:
-        /* TriRV：参数槽 9 tryte、向下排；gen_va_start 把首变参槽地址
+        /* TriRV：参数槽 8 tryte、向下排；gen_va_start 把首变参槽地址
            （序言 spill 区）写入 va_list。 */
         parse_builtin_params(0, "ee");
         r = vtop->r & VT_VALMASK;
@@ -8024,7 +8107,7 @@ ST_FUNC void unary(void)
         vstore();
         break;
     case TOK_builtin_va_arg: {
-        /* 取一个变参：ap 指向首个未取槽（9 tryte），取后 ap 下移 9。
+        /* 取一个变参：ap 指向首个未取槽（8 tryte），取后 ap 下移 8。
            后端口 gen_va_arg 生成 LW/SW/ADDI，语义不依赖源码宏。 */
         parse_builtin_params(0, "et");
         type = vtop->type;
@@ -8966,7 +9049,7 @@ static inline int64_t expr_const64(void)
     expr_const1();
 #ifdef TCC_TARGET_TRIRV
     if ((vtop->r & VT_BIGLIT) && (vtop->r & VT_VALMASK) == VT_CONST)
-        tcc_error("45-trit literal in integer constant expression unsupported"
+        tcc_error("40-trit literal in integer constant expression unsupported"
                   " (array size / case / enum)");
 #endif
     if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM | VT_NONCONST)) != VT_CONST)
@@ -9080,9 +9163,10 @@ static void check_func_return(void)
 /* switch/case */
 
 #ifdef TCC_TARGET_TRIRV
-/* P2a：case 值统一到 45-trit raw 域。小常量走 value64 后规范成
- * raw（负值 = 3^45+v）；BIGLIT 直接取侧表 raw。比较按 switch 类型
- * 做 45-trit 有/无符号解释，range 合并用模 3^45 的 next。 */
+/* P2a：case 值统一到 40-trit raw 域。小常量走 value64 后规范成
+ * raw（负值 = 3^40+v）；BIGLIT 直接取侧表 raw。比较按 switch 类型
+ * 做 40-trit 有/无符号解释，range 合并用模 3^40 的 next。 */
+static tri_i128 tri_case_signed(tri_u128 q);
 static tri_u128 tri_case_raw_from_u64(uint64_t v, int t)
 {
     if (!(t & VT_UNSIGNED) && (int64_t)v < 0)
@@ -9103,8 +9187,24 @@ static tri_u128 tri_case_expr(int t, int *bigp, int64_t *v64p)
         *v64p = tri_u128_to_i64(q);     /* big 路径只用于 q；v 不参与 */
     } else {
         uint64_t v = value64(vtop->c.i, t);
-        q = tri_case_raw_from_u64(v, t);
-        *v64p = (int64_t)v;             /* 保留旧 64-bit 语义给 vpush64 */
+        /* raw 按操作数自身符号性解释：u64 大常量（2^63..3^40，CULLONG）
+           的 c.i 位模式即 raw；有符号常量 c.i 是原生值 → MOD+v 映回 raw。
+           按 switch 类型解释会把 ULL 大常量误当巨大负数（实证 q=5.87e18）。 */
+        if (vtop->type.t & VT_UNSIGNED)
+            q = tri_u128_from_u64(v);
+        else
+            q = tri_case_raw_from_u64(v, t);
+        /* v64p 给 legacy gcase 的 vpush64：必须是 switch 类型下的原生值。
+           u64 大常量（2^63..3^40，操作数无符号）按 word 语义取原生
+           w-3^40；否则按操作数符号映射（tri_fold_raw + tri_case_signed）。 */
+        if (t & VT_UNSIGNED)
+            *v64p = (int64_t)v;
+        else {
+            tri_u128 nn = (vtop->type.t & VT_UNSIGNED)
+                ? tri_u128_from_u64(v)
+                : tri_fold_raw((int64_t)v);
+            *v64p = tri_u128_to_i64(tri_case_signed(nn));
+        }
     }
     vpop();
     return q;
@@ -10233,30 +10333,38 @@ static void write_ldouble(unsigned char *d, void *s)
 }
 
 #if defined TCC_TARGET_TRIRV
-/* TriRV 静态初值编码：45-trit 字 = 9 tryte base-243 LE（VM 字语义
-   word = Σ tryte[i]·3^(5i)，raw 即位模式）。val 取 mod 3^45（负数 =
-   3^45+v；3^45≈2.95e21 超出 uint64，必须 __int128）。
+/* TriRV 静态初值编码：40-trit 字 = 8 tryte base-243 LE（VM 字语义
+   word = Σ tryte[i]·3^(5i)，raw 即位模式）。val 取 mod 3^40（负数 =
+   3^40+v；3^40=12157665459056928801 < 2^64，仍走 __int128 保持统一路径）。
    坑实录：write32le/write64le 是 base-256——int g=1000 写 [232,3,0..]，
    VM 按位读出 961（exit 193≠232），只有初值 <243 时两种基数巧合一致，
    这正是旧 e2e（g=7/{10,20,30}）测不出的原因。 */
-static void tri_write_word45(unsigned char *ptr, int64_t val)
+static void tri_write_word45(unsigned char *ptr, uint64_t uval, int uns)
 {
-    tri_u128 v = tri_u128_from_i64(val);
+    /* ADR-01 v2：3^40 < 2^64，无符号大常量（2^63..3^40）以 u64 位模式存于
+       c.i；有符号常量 c.i 恒为规范有符号值。按符号选解释，raw = 值 mod 3^40。 */
+    tri_u128 v;
     int k;
-    if (val < 0)
-      v = tri_u128_add(v, TRI_FOLD_P45);
-    for (k = 0; k < 9; k++) {
+    if (uns)
+      v = tri_u128_from_u64(uval);
+    else {
+      int64_t sv = (int64_t)uval;
+      v = tri_u128_from_i64(sv);
+      if (sv < 0)
+        v = tri_u128_add(v, TRI_FOLD_MOD);
+    }
+    for (k = 0; k < 8; k++) {
         ptr[k] = (unsigned char)tri_u128_to_u64(
                      tri_u128_umod(v, tri_u128_from_u64(243)));
         v = tri_u128_udiv(v, tri_u128_from_u64(243));
     }
 }
 
-/* BIGLIT：值已在侧表里是 raw 45-trit 字，直接按 base-243 写 9 tryte。 */
+/* BIGLIT：值已在侧表里是 raw 40-trit 字，直接按 base-243 写 8 tryte。 */
 static void tri_write_word45_u128(unsigned char *ptr, tri_u128 v)
 {
     int k;
-    for (k = 0; k < 9; k++) {
+    for (k = 0; k < 8; k++) {
         ptr[k] = (unsigned char)tri_u128_to_u64(
                      tri_u128_umod(v, tri_u128_from_u64(243)));
         v = tri_u128_udiv(v, tri_u128_from_u64(243));
@@ -10314,7 +10422,7 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
         if ((vtop->r & VT_SYM)
             && bt != VT_PTR
 #if PTR_SIZE == 8 || defined TCC_TARGET_TRIRV
-            && (bt != VT_LLONG       /* TriRV：9-tryte 符号指针初值合法（VT_LLONG 同宽） */
+            && (bt != VT_LLONG       /* TriRV：8-tryte 符号指针初值合法（VT_LLONG 同宽） */
 #else
             && (bt != (PTR_SIZE == 8 ? VT_LLONG : VT_INT)
 #endif
@@ -10427,9 +10535,9 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 		break;
 	    case VT_FLOAT:
 #if defined TCC_TARGET_TRIRV
-                {   /* TF45 raw base-243（9 tryte；常量池由 gv 的浮点路径分配） */
-                    double dv = vtop->c.f; tri_u128 raw = tri_tf45_raw(dv); int fk;
-                    for (fk = 0; fk < 9; fk++) {
+                {   /* TF40 raw base-243（8 tryte；常量池由 gv 的浮点路径分配） */
+                    double dv = vtop->c.f; tri_u128 raw = tri_tf40_raw(dv); int fk;
+                    for (fk = 0; fk < 8; fk++) {
                         ((unsigned char *)ptr)[fk] = (unsigned char)tri_u128_to_u64(
                             tri_u128_umod(raw, tri_u128_from_u64(243)));
                         raw = tri_u128_udiv(raw, tri_u128_from_u64(243));
@@ -10441,8 +10549,8 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 		break;
 	    case VT_DOUBLE:
 #if defined TCC_TARGET_TRIRV
-                {   double dv = vtop->c.d; tri_u128 raw = tri_tf45_raw(dv); int fk;
-                    for (fk = 0; fk < 9; fk++) {
+                {   double dv = vtop->c.d; tri_u128 raw = tri_tf40_raw(dv); int fk;
+                    for (fk = 0; fk < 8; fk++) {
                         ((unsigned char *)ptr)[fk] = (unsigned char)tri_u128_to_u64(
                             tri_u128_umod(raw, tri_u128_from_u64(243)));
                         raw = tri_u128_udiv(raw, tri_u128_from_u64(243));
@@ -10453,8 +10561,8 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 		break;
 	    case VT_LDOUBLE:
 #if defined TCC_TARGET_TRIRV
-                {   double dv = (double)vtop->c.ld; tri_u128 raw = tri_tf45_raw(dv); int fk;
-                    for (fk = 0; fk < 9; fk++) {
+                {   double dv = (double)vtop->c.ld; tri_u128 raw = tri_tf40_raw(dv); int fk;
+                    for (fk = 0; fk < 8; fk++) {
                         ((unsigned char *)ptr)[fk] = (unsigned char)tri_u128_to_u64(
                             tri_u128_umod(raw, tri_u128_from_u64(243)));
                         raw = tri_u128_udiv(raw, tri_u128_from_u64(243));
@@ -10474,7 +10582,7 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 	        else if (biginit)
 	          tri_write_word45_u128(ptr, biginitv);
 	        else
-	          tri_write_word45(ptr, val);
+	          tri_write_word45(ptr, val, type->t & VT_UNSIGNED);
 #else
 	        else
 	          write64le(ptr, val);
@@ -10493,7 +10601,7 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
                 else if ((type->t & VT_TINT2) && !IS_TRITN(type->t))
                   tri_write_tint2(ptr, val);   /* __tint2：4 tryte，mod 3^20（C2 方案 A） */
                 else
-                  tri_write_word45(ptr, val);
+                  tri_write_word45(ptr, val, type->t & VT_UNSIGNED);
 #else
                 write32le(ptr, val);
 #endif
@@ -11164,7 +11272,7 @@ static void gen_function(Sym *sym)
     int saved_tri_binary_int = tri_binary_int;
 
     /* 函数级方言：trirv_native 让本函数体内新声明的 int 按原生
-       45-trit 语义解析/生成，不污染调用者或后续函数。 */
+       40-trit 语义解析/生成，不污染调用者或后续函数。 */
     if ((sym->type.ref && sym->type.ref->f.func_trirv_native)
         || sym->f.func_trirv_native)
         tri_binary_int = 0;

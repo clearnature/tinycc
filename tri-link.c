@@ -5,7 +5,7 @@
  *   + n_inst × u32（20-trit 指令，3^20 < 2^32）
  *   + n_seg × (u32 addr + u32 len + bytes)
  * 段布局（对齐 trirv-unified-memory-abi.md）：rodata@100 起，data 接后，
- * bss/common 只记账不写（VM 内存零初始化）；栈 4096+ 向上，零页 argc@0/argv@9/envp@18。
+ * bss/common 只记账不写（VM 内存零初始化）；栈 4096+ 向上，零页 argc@0/argv@8/envp@16。
  * 入口：writer 前置 5 槽 _start（argc/argv 装载 → JAL main → exit(a0)）。
  * 槽 i 的 tryte 地址 = 4*i；JAL 立即数 = 槽偏移。
  *
@@ -186,7 +186,7 @@ static addr_t tri_patch_symbol(TCCState *s1, const char *name, int elf_idx)
     return tri_sym_final(s1, idx, 0);
 }
 
-/* 数据段重定位回填：R_DATA_PTR → 目标地址（45-trit 字，9 tryte LE）
+/* 数据段重定位回填：R_DATA_PTR → 目标地址（40-trit 字，8 tryte LE）
  * 写入段数据 r_offset 处。文本符号地址经 text sh_addr=20 一次到位。 */
 static Section *tri_find_section(TCCState *s1, const char *name)
 {
@@ -219,9 +219,9 @@ static void tri_apply_data_relocs(TCCState *s1, Section *sec)
         /* UNDEF→weak 置 0 / 否则 unresolved 报错（曾对 UNDEF 取
            sections[0]=NULL 解引用 SIGSEGV，extern 探针暴露） */
         val = tri_sym_final(s1, symidx, 1) + (addr_t)relp->r_addend;
-        /* 45-trit 值按 base-243 小端写 9 tryte */
+        /* 40-trit 值按 base-243 小端写 8 tryte */
         v = (uint64_t)val;
-        for (k = 0; k < 9; k++) {
+        for (k = 0; k < PTR_SIZE; k++) {
             unsigned t = (unsigned)(v % 243);
             v /= 243;
             if (relp->r_offset + k < sec->data_offset)
@@ -319,7 +319,7 @@ static int tri_build_image(TCCState *s1, TriObjImage *img)
     out = tcc_malloc(n_inst * 4);
     /* _start 槽 0-4 */
     out[0] = TRI_ENC_I(TRI_OP_LOAD, 0, 0, 2, 10);            /* LW a0,0(zero)  argc */
-    out[1] = TRI_ENC_I(TRI_OP_LOAD, 9, 0, 2, 11);            /* LW a1,9(zero)  argv */
+    out[1] = TRI_ENC_I(TRI_OP_LOAD, 8, 0, 2, 11);            /* LW a1,8(zero)  argv（40-trit：字=8 tryte，VM 把 argv 指针写在零页地址 8） */
     out[2] = TRI_ENC_U(TRI_OP_JAL, main_addr / 4 + TRI_START_SLOTS - 2, 1); /* JAL ra,main：前置后 main 在槽 TRI_START_SLOTS */
     out[3] = TRI_ENC_I(TRI_OP_OPIMM, 93, 0, 0, 17);          /* ADDI a7,zero,93  exit */
     out[4] = TRI_ENC_I(TRI_OP_SYSTEM, 0, 0, 0, 0);           /* ECALL */
@@ -1562,6 +1562,7 @@ static uint32_t ld_resolve(LdObj *o, uint32_t sid, LdGlobal *g, int ng,
             return 0;
         }
         *ok = 1;
+        if (!strcmp(sy->name, "strlen"))
         return gg->addr;
     }
     *ok = 1;
@@ -1592,7 +1593,7 @@ static int tri_link_objects(char **paths, int np, const char *out)
         objs[i].text_base = 56 + text_words * 4;
         text_words += objs[i].nwords;
     }
-    /* 数据布局：rodata 从 100 起；每个对象段按 9 tryte 对齐 */
+    /* 数据布局：rodata 从 100 起；每个对象段按 8 tryte 对齐 */
     pos = 100;
     for (i = 0; i < np; i++) {
         if (!objs[i].rolen) { objs[i].ro_base = 0; continue; }
@@ -1719,12 +1720,12 @@ static int tri_link_objects(char **paths, int np, const char *out)
             if (!ok) { tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1; }
             tgt += (uint32_t)r->addend;
             addr = (r->sec == 2 ? o->ro_base : o->data_base) + r->off;
-            if (addr + 9 > 262144) {
+            if (addr + PTR_SIZE > 262144) {
                 fprintf(stderr, "TriRV link: data reloc out of range\n");
                 tcc_free(words); tcc_free(mem); tcc_free(g); ld_tcc_free(objs, np); return 1;
             }
             v = tgt;
-            for (j = 0; j < 9; j++) {
+            for (j = 0; j < PTR_SIZE; j++) {
                 mem[addr + j] = (unsigned char)(v % 243);
                 v /= 243;
             }

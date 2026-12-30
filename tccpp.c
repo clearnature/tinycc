@@ -44,10 +44,12 @@ ST_DATA int pp_expr;
 /* ------------------------------------------------------------------------- */
 
 #ifdef TCC_TARGET_TRIRV
-/* 45-trit 字面量侧表：CValue 只有 64-bit 槽，>2^64 的值存这里，
+/* 40-trit 字面量侧表：CValue 只有 64-bit 槽，>2^63 的值存这里，
  * token/SValue 只带索引（VT_BIGLIT），codegen 用 tri_load_imm_hw 物化。 */
-/* 3^45 = 0xa0_00000000000000 + ...；limb 常量见 tri-wide.h。 */
-#define TRI_BIG_P45 tri_u128_make(0xa0u, 0x275329fd09495753ULL)
+/* 3^40 = 0xa8b8b452291fe821（恰一 u64）；limb 常量见 tri-wide.h。
+   拼写注意：3^40 本身超出 40-trit 词域上界 3^40-1，词法层按 DEF-INT-LIT-01
+   拒收裸字面量，故写作 (3^40-1) + 1 的常量表达式（值不变）。 */
+#define TRI_BIG_MOD tri_u128_make(0u, 0xa8b8b452291fe820ULL + 1u)
 static tri_u128 *tri_big_tab;
 static int tri_big_n, tri_big_cap;
 
@@ -579,7 +581,7 @@ ST_FUNC const char *get_tok_str(int v, CValue *cv)
         break;
 #ifdef TCC_TARGET_TRIRV
     case TOK_CBIG:
-        sprintf(p, "<45-trit literal #%d>", (int)(cv->i >> 2));
+        sprintf(p, "<40-trit literal #%d>", (int)(cv->i >> 2));
         break;
 #endif
     case TOK_LCHAR:
@@ -2985,7 +2987,7 @@ static void parse_number(const char *p)
             if (wov
                 || tri_u128_cmpu(w,
                        tri_u128_udiv(
-                           tri_u128_sub(TRI_BIG_P45,
+                           tri_u128_sub(TRI_BIG_MOD,
                                tri_u128_add(tri_u128_from_u64(1),
                                             tri_u128_from_u64((unsigned)t))),
                            tri_u128_from_u64((unsigned)b))) > 0)
@@ -3065,7 +3067,7 @@ static void parse_number(const char *p)
         tokc.i = n;
 #if defined TCC_TARGET_TRIRV
         if (wov)
-            tcc_error("integer constant exceeds 45-trit word (3^45)");
+            tcc_error("integer constant exceeds 40-trit word (3^40)");
         if (!tri_u128_is_zero(tri_u128_shr(w, 64))) {
             int idx = tri_biglit_add(w);
             tok = TOK_CBIG;
@@ -4269,7 +4271,7 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
         , -1);
 #ifdef TCC_TARGET_TRIRV
       /* TriRV 的 va_start/va_arg 是编译器内建 token（tcctok.h TRIRV），
-         由 tri-gen 按 9-tryte 槽 ABI 生成；tccdefs 的通用分支在此目标
+         由 tri-gen 按 8-tryte 槽 ABI 生成；tccdefs 的通用分支在此目标
          不适用，显式清掉宏，避免宏先于 token 展开。 */
       cstr_cat(cs, "#undef __builtin_va_start\n"
                    "#undef __builtin_va_arg\n", -1);

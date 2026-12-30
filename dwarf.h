@@ -992,8 +992,10 @@ enum
 /* ID indicating CIE as opposed to FDE in .debug_frame.  */
 enum
   {
-    DW_CIE_ID_32 = 0xffffffffU,		 /* In 32-bit format CIE header.  */
-    DW_CIE_ID_64 = 0xffffffffffffffffULL /* In 64-bit format CIE header.  */
+    DW_CIE_ID_32 = 0xffffffffU		 /* In 32-bit format CIE header.  */
+    /* 45→40 移植（2026-12-30）：DW_CIE_ID_64 = 0xffffffffffffffffULL（DWARF64
+       CIE id，≈1.84e19）超出 40-trit 词域 3^40-1 ≈ 1.21e19；本编译器不产出
+       DWARF64，该常量全仓库无使用者，故移除而非缩值。 */
   };
 
 

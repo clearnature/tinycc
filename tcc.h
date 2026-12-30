@@ -1097,7 +1097,7 @@ struct filespec {
                                 constant expression */
 #ifdef TCC_TARGET_TRIRV
 #define VT_BIGLIT    0x2000  /* VT_CONST whose c.i is an index into the
-                                45-trit literal side table (value > 2^64) */
+                                40-trit literal side table (value > 2^63) */
 #endif
 #define VT_MUSTBOUND 0x4000  /* bound checking must be done before
                                 dereferencing value */
@@ -1159,7 +1159,7 @@ struct filespec {
 #define IS_TRITN(t)     (((t) & VT_TRITN) != 0)
 #define TRITN_WIDTH(t)  ((((unsigned)(t) >> VT_STRUCT_SHIFT) & 0x3f) - 8)
 /* B1.1：_BinInt(N)，N=8/16/32/64；C23 _BitInt(N≤64) 用 exact 宽域，
-   存储 9 tryte，运算降级到 __bin_*。 */
+   存储 8 tryte，运算降级到 __bin_*。 */
 #define VT_BININT       0x20000000
 #define VT_BININT_EXACT 0x80000000u /* TriRV _BitInt: width field is exact bits */
 #define VT_BININT_W(n)  ((((unsigned)(n) / 8) & 0x3f) << VT_STRUCT_SHIFT)
@@ -1292,7 +1292,7 @@ static inline unsigned binint_make(int w, int uns, int exact) {
 #define TOK_LINENUM 0xcf /* line number info */
 #define TOK_CCHAR8  0xd0 /* u8 character constant (C23), type unsigned char */
 #ifdef TCC_TARGET_TRIRV
-#define TOK_CBIG    0xd1 /* 45-trit integer literal, tokc.i = idx*4 + uns */
+#define TOK_CBIG    0xd1 /* 40-trit integer literal, tokc.i = idx*4 + uns */
 #endif
 
 #ifdef TCC_TARGET_TRIRV
@@ -1861,7 +1861,7 @@ ST_FUNC const TargetInfo *tcc_target_info(void);    /* P1 目标描述查询 */
 ST_FUNC void gen_tritn_narrow(int n, int uns);      /* P5：mod 3^n + n-trit 符号 */
 ST_FUNC void gen_binint_narrow(int n);              /* B1.1：mod 2^n */
 ST_FUNC void gen_binchar_narrow(void);              /* B2.0：mod 256 */
-ST_FUNC tri_u128 tri_tf45_raw(double v);   /* TF45 编码（init_putv 常量池用） */
+ST_FUNC tri_u128 tri_tf40_raw(double v);   /* TF40 编码（init_putv 常量池用） */
 ST_FUNC void gen_cvt_tri_narrow(int bt, int uns);
 ST_FUNC void gen_cvt_tri_narrow20(void);   /* TriRV __tint2：mod 3^20 + 20-trit 符号扩展 */
 ST_FUNC void tri_lang_mode_reset(void);  /* 每个 TU 重置 binary-int 方言判定 */

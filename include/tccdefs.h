@@ -279,7 +279,7 @@
     #define __builtin_va_arg(ap,type) (*(sizeof(type) > (2*__va_reg_size) ? *(type **)((ap += __va_reg_size) - __va_reg_size) : (ap = (va_list)(_tcc_align(ap,type) + (sizeof(type)+__va_reg_size - 1)& -__va_reg_size), (type *)(ap - ((sizeof(type)+ __va_reg_size - 1)& -__va_reg_size)))))
 
 #elif defined __trirv
-    /* va_list = 指向下一个 9-tryte 参数槽的指针。va_start/va_arg 是
+    /* va_list = 指向下一个 8-tryte 参数槽的指针。va_start/va_arg 是
        编译器内建 token（tcctok.h TRIRV 分支），由 tri-gen 的
        gen_va_start/gen_va_arg 按 ABI 生成，不在这里用源码宏模拟。 */
     typedef char *__builtin_va_list;
