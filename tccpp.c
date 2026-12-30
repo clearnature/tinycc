@@ -79,7 +79,7 @@ static char token_buf[STRING_MAX_SIZE + 1];
 static CString cstr_buf;
 static TokenString tokstr_buf;
 static TokenString unget_buf;
-static unsigned char isidnum_table[256 - CH_EOF];
+static unsigned char isidnum_table[257];   /* 256-CH_EOF 等价改写（CH_EOF=-1）——W2 二分实验 */
 static int pp_debug_tok, pp_debug_symv;
 static int pp_counter;
 static void tok_print(const int *str, const char *msg, ...);
@@ -3764,7 +3764,7 @@ static inline int *macro_twosharps(const int *ptr0)
                 if (*file->buf_ptr == 0)
                     break;
                 tok_str_add(&macro_str1, ' ');
-                l = file->buf_ptr - file->buffer;
+                l = (int)((uint8_t *)file->buf_ptr - (uint8_t *)file->buffer);   /* 同型指针差 */
                 tcc_warning("pasting \"%.*s\" and \"%s\" does not give a valid"
                     " preprocessing token", l - n, file->buffer + n, file->buf_ptr);
             }

@@ -34,6 +34,10 @@ static int tri_lcm(int a, int b)
 
 #define USING_GLOBALS
 #include "tcc.h"
+#ifndef INT64_MIN
+#define INT64_MIN (-(9223372036854775807LL) - 1)   /* native 模式无 stdint.h：9223372036854775808>3^40? 否——9.22e18<1.216e19，域内 */
+#define INT64_MAX 9223372036854775807LL
+#endif
 
 #ifdef TCC_TARGET_TRIRV
 /* 单对象上限：3^14=4,782,969 tryte（16MiB 栈约 29%，留多对象余量）。
@@ -9084,7 +9088,7 @@ ST_FUNC int expr_const(void)
     int64_t wc = expr_const64();
     c = wc;
     if (c != wc && (unsigned)c != wc)
-        tcc_error("constant exceeds 32 bit");
+        { char db[160]; snprintf(db,sizeof(db),"constant exceeds 32 bit (val=%lld hex=0x%llx tok=%d name=[%s] at %s:%d)",(long long)wc,(unsigned long long)wc,(int)tok,get_tok_str(tok,&tokc),file?file->filename:"?",file?file->line_num:-1); tcc_error("%s",db); }
     return c;
 }
 

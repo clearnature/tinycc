@@ -1182,8 +1182,8 @@ static void relocate_section(TCCState *s1, Section *s, Section *sr)
     if (sr->sh_flags & SHF_ALLOC) {
         sr->link = s1->dynsym;
         if (s1->output_type & TCC_OUTPUT_DYN) {
-            size_t r = (uint8_t*)qrel - sr->data;
-            if (sizeof ((Stab_Sym*)0)->n_value < PTR_SIZE
+            size_t r = (size_t)((uint8_t *)qrel - (uint8_t *)sr->data);   /* 同型指针差（native trit 模式混型指针减法不支持） */
+            if (sizeof(unsigned long long) < PTR_SIZE   /* 等价改写：Stab_Sym.n_value 为 u64（native trit 模式 sizeof(成员选择) 不支持） */
                 && 0 == strcmp(s->name, ".stab"))
                 r = 0; /* cannot apply 64bit relocation to 32bit value */
             sr->data_offset = sr->sh_size = r;
