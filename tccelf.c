@@ -19,6 +19,7 @@
  */
 
 #include "tcc.h"
+long __tri_syscall(long, long, long, long, long, long, long); /* lead W1 debug fwd decl */
 
 /* Define this to get some debug output during relocation processing.  */
 #undef DEBUG_RELOC
@@ -4224,3 +4225,11 @@ ST_FUNC int tcc_load_ldscript(TCCState *s1, int fd)
     return ret < 0 ? ret : -ret;
 }
 #endif /* !ELF_OBJ_ONLY */
+
+/* HOST 链接存根：__tri_syscall 仅 guest 自举执行（syscall_shim.c 在 guest 链接集内）；
+   host trirv-tcc 自身链接需要符号存根。 */
+long __tri_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5)
+{
+    (void)n; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return 0;
+}
