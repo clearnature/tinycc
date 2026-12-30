@@ -455,7 +455,19 @@ PUB_FUNC void *tcc_realloc_debug(void *ptr, unsigned long size, const char *file
 PUB_FUNC char *tcc_strdup_debug(const char *str, const char *file, int line)
 {
     char *ptr;
-    ptr = tcc_malloc_debug(strlen(str) + 1, file, line);
+    size_t sl = strlen(str);
+    if (sl > 120) {
+        /* S2/B1 探针：长串 strdup 取证（修完即删） */
+        __tri_syscall(64, 2, (long)"[dup] len=", 9, 0, 0, 0);
+        { char b[20]; unsigned long v = (unsigned long)sl; int k = 19; b[k] = 0; do { b[--k] = '0' + (v % 10); v /= 10; } while (v && k); __tri_syscall(64, 2, (long)(b+k), 19-k, 0, 0, 0); }
+        __tri_syscall(64, 2, (long)" str=[", 6, 0, 0, 0);
+        __tri_syscall(64, 2, (long)str, sl > 128 ? 128 : (long)sl, 0, 0, 0);
+        __tri_syscall(64, 2, (long)"] ", 2, 0, 0, 0);
+        { const char *x = file; unsigned long l = 0; while (x[l]) l++; __tri_syscall(64, 2, (long)x, l, 0, 0, 0); }
+        { char b2[12]; unsigned long v2 = (unsigned long)line; int k2 = 11; b2[k2] = 0; do { b2[--k2] = '0' + (v2 % 10); v2 /= 10; } while (v2 && k2); __tri_syscall(64, 2, (long)":", 1, 0, 0, 0); __tri_syscall(64, 2, (long)(b2+k2), 11-k2, 0, 0, 0); }
+        __tri_syscall(64, 2, (long)"\n", 1, 0, 0, 0);
+    }
+    ptr = tcc_malloc_debug(sl + 1, file, line);
     strcpy(ptr, str);
     return ptr;
 }
