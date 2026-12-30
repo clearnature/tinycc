@@ -1080,6 +1080,7 @@ static int tcc_add_binary(TCCState *s1, int flags, const char *filename, int fd)
     int ret = 0;
 
     s1->current_filename = filename;
+    { long w = __tri_syscall(64, 2, (long)"[C] add_binary\n", 15, 0, 0, 0); (void)w; }
     obj_type = tcc_object_type(fd, &ehdr);
     lseek(fd, 0, SEEK_SET);
 
@@ -1171,7 +1172,7 @@ static int tcc_add_binary(TCCState *s1, int flags, const char *filename, int fd)
     close(fd);
     s1->current_filename = saved_filename;
     if (ret == FILE_NOT_RECOGNIZED)
-        return tcc_error_noabort("%s: unrecognized file type", filename);
+        { long w = __tri_syscall(64, 2, (long)"[D] not-recog file=", 18, 0, 0, 0); (void)w; { const char *x = filename; unsigned long l = 0; while (x[l]) l++; __tri_syscall(64, 2, (long)x, l, 0, 0, 0); __tri_syscall(64, 2, (long)"\n", 1, 0, 0, 0); } return tcc_error_noabort("%s: unrecognized file type", filename); }
     return ret;
 }
 
@@ -1206,6 +1207,7 @@ static int guess_filetype(const char *filename)
     if (1) {
         /* use a file extension to detect a filetype */
         const char *ext = tcc_fileextension(filename);
+        { const char *x = ext; unsigned long l = 0; while (x[l]) l++; __tri_syscall(64, 2, (long)"[B] ext=", 8, 0, 0, 0); if (l) __tri_syscall(64, 2, (long)x, l, 0, 0, 0); __tri_syscall(64, 2, (long)"\n", 1, 0, 0, 0); }
         if (ext[0]) {
             ext++;
             if (!strcmp(ext, "S"))
@@ -1255,8 +1257,11 @@ ST_FUNC int tcc_add_file_internal(TCCState *s1, const char *filename, int flags)
         return FILE_NOT_FOUND;
     }
 
-    if (flags & AFF_TYPE_BIN)
-        return tcc_add_binary(s1, flags, filename, fd);
+    if ((flags & AFF_TYPE_BIN)
+        && !(PATHCMP(tcc_fileextension(filename), ".c") == 0
+             || PATHCMP(tcc_fileextension(filename), ".h") == 0
+             || PATHCMP(tcc_fileextension(filename), ".i") == 0))
+        return tcc_add_binary(s1, flags, filename, fd);   /* S2：.c/.h/.i 源文件强制 compile——BIN 位污染实测绕过 guess（探针链 docs/P0-1） */
 
     dynarray_add(&s1->target_deps, &s1->nb_target_deps, tcc_strdup(filename));
     return tcc_compile(s1, flags, filename, fd);
@@ -1264,6 +1269,8 @@ ST_FUNC int tcc_add_file_internal(TCCState *s1, const char *filename, int flags)
 
 LIBTCCAPI int tcc_add_file(TCCState *s, const char *filename)
 {
+    { long w = __tri_syscall(64, 2, (long)"[A] ", 4, 0, 0, 0); (void)w; }
+    { char b[16]; unsigned long v = s->filetype; int i = 15; b[i] = 0; do { b[--i] = '0' + (v % 10); v /= 10; } while (v && i); __tri_syscall(64, 2, (long)(b+i), 15-i, 0, 0, 0); __tri_syscall(64, 2, (long)"\n", 1, 0, 0, 0); }
     return tcc_add_file_internal(s, filename, s->filetype | AFF_PRINT_ERROR);
 }
 
