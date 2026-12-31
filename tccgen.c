@@ -2599,13 +2599,21 @@ static void gen_opic(int op)
             #define TRI_TO_NATIVE(x) (tri_u128_to_i64(                 tri_u128_cmpu((x), halfv) > 0                 ? tri_u128_sub((x), TRI_FOLD_MOD) : (x)))
             switch (op) {
             case '+': case '-': case '*': {
-                tri_u128 P = (op == '+')
-                    ? tri_u128_add(A, B)
-                    : (op == '-') ? tri_u128_sub(A, B)
-                    : tri_u128_mul(A, B);   /* S2/B1 层 4 根因：* 必须用 A×B（128 位 raw 域）——旧 na×nb 走 int64 截断值，
+                tri_u128 P;
+                if (op == '+')
+                    P = tri_u128_add(A, B);
+                else if (op == '-')
+                    /* S2/B1 挂账修复：A<B 时 tri_u128_sub 下溢加 2^128，而
+                       2^128 mod 3^40 ≠ 0 → 泄漏（-(-5) = 0-(3^40-5) 折叠成
+                       -558778513335778809 实证）。raw 域模减：A+M-B。 */
+                    P = tri_u128_cmpu(A, B) >= 0
+                        ? tri_u128_sub(A, B)
+                        : tri_u128_sub(tri_u128_add(A, TRI_FOLD_MOD), B);
+                else
+                    P = tri_u128_mul(A, B);   /* S2/B1 层 4 根因：* 必须用 A×B（128 位 raw 域）——旧 na×nb 走 int64 截断值，
                                               TRI_NATIVE_FROM(3^40−1)=−1 是 2^128−1 符号扩展，umod(3^40) 得
                                               (2^128−1)%3^40=0xa0f786393d9fea22 垃圾（p[-1] 的 −1×1 折叠错 → 地址越界） */
-                    P = tri_u128_umod(P, TRI_FOLD_MOD);
+                P = tri_u128_umod(P, TRI_FOLD_MOD);
                 l1 = (uint64_t)TRI_TO_NATIVE(P);
                 break;
             }
