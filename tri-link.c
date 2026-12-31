@@ -169,16 +169,34 @@ static int tri_find_defined_sym(TCCState *s1, const char *name)
 /* 补丁符号解析：优先 elf_idx（补丁创建时快照，Sym 尚存活、索引精确），
    快照未定义或缺失时按名查 symtab（extern 声明在先、定义在后续 TU——
    声明 Sym 的 c 恒 0，跨 TU 解析靠名字）。均落空 → unresolved。 */
+/* 链接器保留槽符号表（前置 blob 中的内建函数，绝不可被 symtab 定义顶掉）。
+   S2/B1 真凶复盘（2026-12-31）：HOST 链接存根 `__tri_syscall` 被 ONE_SOURCE
+   编入 guest 自举 tcc.c TU，symtab 出现 st_shndx≠UNDEF 的"真定义"→ 下方白名单
+   （仅 idx<=0 生效）不命中 → JAL 跳到存根 → 所有 syscall 返 0 → brk(0)=0 →
+   malloc(32)=16 → free 链污染 → seed 死循环。修复：保留符号**优先于** symtab
+   直解，且检测到假定义时显式告警（下次再被静默顶掉会立刻暴露）。 */
+static const char *const tri_reserved_syms[] = { "__tri_syscall", NULL };
+
 static addr_t tri_patch_symbol(TCCState *s1, const char *name, int elf_idx)
 {
-    int idx = tri_sym_defined(s1, elf_idx) ? elf_idx
-            : (name ? tri_find_defined_sym(s1, name) : 0);
+    int idx;
+    if (name) {
+        for (int ri = 0; tri_reserved_syms[ri]; ri++) {
+            if (!strcmp(name, tri_reserved_syms[ri])) {
+                int di = tri_find_defined_sym(s1, name);
+                if (di > 0 && tri_sym_defined(s1, di))
+                    fprintf(stderr, "TriRV: WARNING: reserved symbol '%s' has a symtab "
+                            "definition (text %lld); linker blob wins — remove the "
+                            "guest-visible stub (hint: #ifndef __TRIRV__)\n",
+                            name, (long long)tri_sym_final(s1, di, 0));
+                return TRI_SYSCALL_SLOT * 4;
+            }
+        }
+    }
+    idx = tri_sym_defined(s1, elf_idx) ? elf_idx
+        : (name ? tri_find_defined_sym(s1, name) : 0);
     if (idx > 0 && !tri_sym_defined(s1, idx)) idx = 0;
     if (idx <= 0) {
-        /* 链接器内建符号白名单（tri_sym_final 同款）：__tri_syscall 的
-           extern 声明可能被 symtab 剪枝（idx<=0 走到这里）——按名直解。 */
-        if (name && !strcmp(name, "__tri_syscall"))
-          return TRI_SYSCALL_SLOT * 4;   /* 前置区绝对地址（非 text 相对）：槽 5 → 20 */
         fprintf(stderr, "TriRV: unresolved reference%s%s\n",
                 name ? " to '" : "", name ? name : "");
         exit(1);
