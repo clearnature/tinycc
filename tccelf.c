@@ -703,8 +703,13 @@ version_add (TCCState *s1)
 /* catch .tbss also */
 static int IS_BSS(TCCState *s1, int ndx)
 {
+    /* S2/B1 层 6 根因修复：ndx==SHN_UNDEF(0) 时 sections[0] 是 NULL（"no
+       section zero" 占位）——旧代码解引用 NULL->sh_type，host 下 UB 偶然
+       不崩，guest 40-trit 下读地址 0（_start 槽非零）返回随机值，致全局
+       变量定义走 "data keeps precedence" 空分支被静默丢弃（a-d 全 UND 实证）。
+       UND/负索引一律非 BSS。 */
     return ndx == SHN_COMMON
-     || (ndx < s1->nb_sections
+     || (ndx > 0 && ndx < s1->nb_sections
          && s1->sections[ndx]->sh_type == SHT_NOBITS);
 }
 

@@ -181,7 +181,7 @@ TRI_WIDE_FN tri_u128 tri_u128_udivmod(tri_u128 a, tri_u128 b, tri_u128 *rem)
     if (a.hi == 0 && b.hi == 0 && b.lo != 0) {
         q.lo = a.lo / b.lo;
         if (rem)
-            *rem = tri_u128_make(a.lo % b.lo, 0);
+            *rem = tri_u128_make(0, a.lo % b.lo); /* 修复：make(hi,lo) 参数序，旧写反致余数 lo=0 */
         return q;
     }
     for (i = 127; i >= 0; i--) {

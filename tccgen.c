@@ -74,7 +74,12 @@ static SValue _vstack[1 + VSTACK_SIZE];
 #define vstack (_vstack + 1)
 
 ST_DATA int nocode_wanted; /* no code generation wanted */
-#define NODATA_WANTED (nocode_wanted > 0) /* no static data output wanted either */
+/* S2/B1 层 6 根因修复：原为 (nocode_wanted > 0)，依赖 DATA_ONLY_WANTED=0x80000000
+   在 32 位补码下为负。TriRV 原生 int（非 32 位补码）中 0x80000000=2147483648 为正，
+   致数据模式（nocode_wanted=DATA_ONLY_WANTED）被误判为 NODATA_WANTED，
+   put_extern_sym 早退、全局变量定义全部丢弃（a–d 全 UND 实证）。语义等价改写：
+   仅当存在 DATA_ONLY 以外的位时才算 NODATA（= 原 int32 下 "> 0" 的真值）。 */
+#define NODATA_WANTED (nocode_wanted != 0 && !(nocode_wanted & DATA_ONLY_WANTED)) /* no static data output wanted either */
 #define DATA_ONLY_WANTED 0x80000000 /* ON outside of functions and for static initializers */
 
 /* no code output after unconditional jumps such as with if (0) ... */
