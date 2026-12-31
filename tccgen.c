@@ -2683,6 +2683,11 @@ static void gen_opic(int op)
            = ÷3^k 向零截断（≡ 除法口径，后端 SRAI 同语义）。k ≤ 44 折叠；
            k ≥ 45 回退后端（k∈[45,4096] 发 0/符号，>4096 编译期报错）。 */
         case TOK_SHL:
+            if (tri_host_c_mode) {   /* HOST_C：常量折叠二进制语义（T1 同族，0x80000000u>>1 实证三值残留） */
+                int shm_ = ((vtop[-1].type.t & VT_BTYPE) == VT_LLONG) ? 63 : 31;
+                if (l2 < 0 || l2 > shm_) goto general_case;
+                l1 = (uint64_t)l1 << l2; break;
+            }
             if (l2 > 44) goto general_case;
             {
                 tri_u128 rr = tri_u128_mul(tri_fold_raw((int64_t)l1),
@@ -2694,11 +2699,21 @@ static void gen_opic(int op)
             }
             break;
         case TOK_SHR:
+            if (tri_host_c_mode) {
+                int shm_ = ((vtop[-1].type.t & VT_BTYPE) == VT_LLONG) ? 63 : 31;
+                if (l2 < 0 || l2 > shm_) goto general_case;
+                l1 = (uint64_t)l1 >> l2; break;
+            }
             if (l2 > 44) goto general_case;
             l1 = tri_u128_to_u64(tri_u128_udiv(tri_fold_raw((int64_t)l1),
                                                tri_pow3((int)l2)));
             break;
         case TOK_SAR:
+            if (tri_host_c_mode) {
+                int shm_ = ((vtop[-1].type.t & VT_BTYPE) == VT_LLONG) ? 63 : 31;
+                if (l2 < 0 || l2 > shm_) goto general_case;
+                l1 = (uint64_t)((int64_t)l1 >> l2); break;
+            }
             if (l2 > 44) goto general_case;
             l1 = (uint64_t)((int64_t)l1 / tri_u128_to_i64(tri_pow3((int)l2)));  /* C / 向零截断 = SRA 口径 */
             break;

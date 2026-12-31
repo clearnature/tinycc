@@ -1521,12 +1521,14 @@ static void gen_opil(int op)
            语义即 C int 位型（0xFFFFFFF8 → 赋回 int 时三补码正确）。 */
         const char *hn = (op == '&') ? "__bin_and"
                        : (op == '|') ? "__bin_or" : "__bin_xor";
+        int w_ = ((vtop[-1].type.t & VT_BTYPE) == VT_LLONG
+                   || (vtop[0].type.t & VT_BTYPE) == VT_LLONG) ? 63 : 32;   /* 按较宽操作数分流 */
         gv2(RC_INT, RC_INT);
-        vpushi(32); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
+        vpushi(w_); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
         vswap();
-        vpushi(32); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
+        vpushi(w_); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
         vswap();
-        vpushi(32);
+        vpushi(w_);
         vpush_helper_name(hn);
         vrott(4);
         gfunc_call(3);
@@ -1557,23 +1559,28 @@ static void gen_opil(int op)
        k>4096 编译期报错（NEG 门控）。方案 A ×2^k 路径（ADD 链/MUL/DIVU+
        floor 修正）整体退役。 */
     if (tri_host_c_mode && (op == TOK_SHL || op == TOK_SHR || op == TOK_SAR)) {
-        /* S2/B1：HOST_C TU 移位=二进制 ×2^k（三值 SLLI=×3^k 仅方言） */
+        /* HOST_C TU 移位=二进制 ×2^k（三值 SLLI=×3^k 仅方言）。
+           T1 修复（裁决 D2）：按操作数类型分流——int/unsigned → n=32 域内精确；
+           long/unsigned long → n=63（ADR-01 v2 bootstrap 63 位承载）。被移位数先
+           from_native(·,n) 归一；sar/shr 结果仅在操作数 signed 时 to_native
+           符号化（unsigned 保留 raw：0x80000000u>>1 不得符号化）。 */
+        int t1_ = vtop[-1].type.t;
+        int w_ = ((t1_ & VT_BTYPE) == VT_LLONG) ? 63 : 32;
+        int sg_ = !(t1_ & VT_UNSIGNED);
         const char *hn = (op == TOK_SHL) ? "__bin_shl"
                        : (op == TOK_SHR) ? "__bin_shr" : "__bin_sar";
-        /* H2 同族：被移位数 from_native(·,32) 归一（负 int 三补码 → mod 2^32
-           raw），n=32 域内精确（-16>>2 实测 7.3e17 垃圾）。 */
         gv2(RC_INT, RC_INT);
         vswap();
-        vpushi(32); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
+        vpushi(w_); vpush_helper_name("__bin_from_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
         vswap();
-        vpushi(32);
+        vpushi(w_);
         vpush_helper_name(hn);
         vrott(4);
         gfunc_call(3);
         vpushi(0);
         vtop->r = REG_IRET;
-        if (op == TOK_SAR) {   /* sar 结果 raw → C 有符号 int（__bin_to_native 读路径） */
-            vpushi(32); vpush_helper_name("__bin_to_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
+        if (sg_ && op != TOK_SHL) {
+            vpushi(w_); vpush_helper_name("__bin_to_native"); vrott(3); gfunc_call(2); vpushi(0); vtop->r = REG_IRET;
         }
         return;
     }
@@ -1692,10 +1699,11 @@ ST_FUNC void gen_tnot(void)
     int a, d;
     gv(RC_INT);
     if (tri_host_c_mode) {
-        /* HOST_C TU ~ = 二进制取反（TNOT=2-x 仅方言）。n=32：~0=2^32−1 →
-           int 三补码 −1 ✓（n=64 的 2^63−1 在 40-trit 内解释为 −2.9e18，
-           bootstrap 限制记账 ADR-01 v2）。 */
-        vpushi(32);
+        /* HOST_C TU ~ = 二进制取反（TNOT=2-x 仅方言）。T2 修复（裁决 D3）：按
+           操作数类型分流——int → n=32（~0 → −1 ✓）；long/unsigned long → n=63
+           （~7UL 不得截到 32 位丢 bit 32+，0x100000007UL & ~7UL 实证）。 */
+        int w_ = ((vtop->type.t & VT_BTYPE) == VT_LLONG) ? 63 : 32;
+        vpushi(w_);
         vpush_helper_name("__bin_not");
         vrott(3);
         gfunc_call(2);
