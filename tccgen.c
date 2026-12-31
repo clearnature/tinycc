@@ -2597,7 +2597,9 @@ static void gen_opic(int op)
                 tri_u128 P = (op == '+')
                     ? tri_u128_add(A, B)
                     : (op == '-') ? tri_u128_sub(A, B)
-                    : tri_u128_mul(tri_u128_from_i64(na), tri_u128_from_i64(nb));
+                    : tri_u128_mul(A, B);   /* S2/B1 层 4 根因：* 必须用 A×B（128 位 raw 域）——旧 na×nb 走 int64 截断值，
+                                              TRI_NATIVE_FROM(3^40−1)=−1 是 2^128−1 符号扩展，umod(3^40) 得
+                                              (2^128−1)%3^40=0xa0f786393d9fea22 垃圾（p[-1] 的 −1×1 折叠错 → 地址越界） */
                     P = tri_u128_umod(P, TRI_FOLD_MOD);
                 l1 = (uint64_t)TRI_TO_NATIVE(P);
                 break;
@@ -4696,6 +4698,7 @@ done:
     vtop->type = *type;
     vtop->type.t &= ~ ( VT_QUAL | VT_ARRAY | VT_TLS );
     bitint_narrow();
+
 }
 
 /* return type size as known at compile time. Put alignment at 'a' */
