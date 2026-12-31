@@ -4226,9 +4226,16 @@ ST_FUNC int tcc_load_ldscript(TCCState *s1, int fd)
 #endif /* !ELF_OBJ_ONLY */
 
 /* HOST 链接存根：__tri_syscall 仅 guest 自举执行（syscall_shim.c 在 guest 链接集内）；
-   host trirv-tcc 自身链接需要符号存根。 */
+   host trirv-tcc 自身链接需要符号存根。
+   S2/B1 根因修复（2026-12-31）：guest 自举（-D__TRIRV__）时必须排除——此存根
+   曾被 seed 当作 __tri_syscall 的真实定义编入 text（symtab st_shndx≠UNDEF），
+   tri_patch_symbol 走 tri_sym_final 跳到存根而非前置 blob（pc=20）→ 所有 syscall
+   返回 0 → brk(0)=0 → malloc(32)=0+16=16 → free 链污染 → seed 死循环
+   （JAL 实拍 pc=593792 -> 414220 -> 返回 0，ECALL 0 次）。 */
+#ifndef __TRIRV__
 long __tri_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5)
 {
     (void)n; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return 0;
 }
+#endif
