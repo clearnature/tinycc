@@ -15,8 +15,8 @@
 #define TRI_OP_AUIPC 8u
 #define TRI_OP_SYSTEM 9u
 
-/* 助记符 -> (opcode, funct, funct2, 格式)  格式: 0=R 1=I 2=S 3=B 4=U 5=J */
-enum { TRI_FMT_R=0, TRI_FMT_I, TRI_FMT_S, TRI_FMT_B, TRI_FMT_U, TRI_FMT_J };
+/* 助记符 -> (opcode, funct, funct2, 格式)  格式: 0=R 1=I 2=S 3=B 4=U 5=J 6=L(长指令) */
+enum { TRI_FMT_R=0, TRI_FMT_I, TRI_FMT_S, TRI_FMT_B, TRI_FMT_U, TRI_FMT_J, TRI_FMT_L };
 
 /* 字段权重（3 的幂，u32 常量） */
 #define TRI_W_OP 1u
@@ -472,6 +472,38 @@ enum { TRI_FMT_R=0, TRI_FMT_I, TRI_FMT_S, TRI_FMT_B, TRI_FMT_U, TRI_FMT_J };
 #define TRI_FLE_S_FUNCT 2u
 #define TRI_FLE_S_FUNCT2 0u
 #define TRI_FLE_S_FMT TRI_FMT_R
+#define TRI_FMADD_TF20_OP 26u
+#define TRI_FMADD_TF20_FUNCT 0u
+#define TRI_FMADD_TF20_FUNCT2 0u
+#define TRI_FMADD_TF20_FMT TRI_FMT_L
+#define TRI_FMADD_TF40_OP 26u
+#define TRI_FMADD_TF40_FUNCT 0u
+#define TRI_FMADD_TF40_FUNCT2 1u
+#define TRI_FMADD_TF40_FMT TRI_FMT_L
+#define TRI_FMSUB_TF20_OP 26u
+#define TRI_FMSUB_TF20_FUNCT 1u
+#define TRI_FMSUB_TF20_FUNCT2 0u
+#define TRI_FMSUB_TF20_FMT TRI_FMT_L
+#define TRI_FMSUB_TF40_OP 26u
+#define TRI_FMSUB_TF40_FUNCT 1u
+#define TRI_FMSUB_TF40_FUNCT2 1u
+#define TRI_FMSUB_TF40_FMT TRI_FMT_L
+#define TRI_FNMSUB_TF20_OP 26u
+#define TRI_FNMSUB_TF20_FUNCT 2u
+#define TRI_FNMSUB_TF20_FUNCT2 0u
+#define TRI_FNMSUB_TF20_FMT TRI_FMT_L
+#define TRI_FNMSUB_TF40_OP 26u
+#define TRI_FNMSUB_TF40_FUNCT 2u
+#define TRI_FNMSUB_TF40_FUNCT2 1u
+#define TRI_FNMSUB_TF40_FMT TRI_FMT_L
+#define TRI_FNMADD_TF20_OP 26u
+#define TRI_FNMADD_TF20_FUNCT 3u
+#define TRI_FNMADD_TF20_FUNCT2 0u
+#define TRI_FNMADD_TF20_FMT TRI_FMT_L
+#define TRI_FNMADD_TF40_OP 26u
+#define TRI_FNMADD_TF40_FUNCT 3u
+#define TRI_FNMADD_TF40_FUNCT2 1u
+#define TRI_FNMADD_TF40_FMT TRI_FMT_L
 
 /* 组装宏（r = 原始值 mod 3^20，u32 直发） */
 #define TRI_ENC_R(op,f2,rs2,rs1,f,rd)  ((op) + (rd)*TRI_W_RD + (f)*TRI_W_FUNCT + (rs1)*TRI_W_RS1 + (rs2)*TRI_W_RS2 + (f2)*TRI_W_FUNCT2)
